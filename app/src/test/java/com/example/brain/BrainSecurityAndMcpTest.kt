@@ -5,6 +5,7 @@ import com.example.brain.core.ImportResult
 import com.example.brain.core.auth.AuthDecision
 import com.example.brain.core.auth.AuthorizationEngine
 import com.example.brain.core.auth.TokenCrypto
+import com.example.brain.core.auth.VaultCrypto
 import com.example.brain.core.event.BrainEventBus
 import com.example.brain.core.model.AccessLimits
 import com.example.brain.core.model.AccessProfile
@@ -12,6 +13,7 @@ import com.example.brain.core.model.AccessProtocol
 import com.example.brain.core.model.AgentPersona
 import com.example.brain.core.model.AgentRecord
 import com.example.brain.core.model.ApprovalStatus
+import com.example.brain.core.model.AttachmentKind
 import com.example.brain.core.model.AuditLogEntry
 import com.example.brain.core.model.AuditOutcome
 import com.example.brain.core.model.ConflictRecord
@@ -21,6 +23,7 @@ import com.example.brain.core.model.DuplicateCandidate
 import com.example.brain.core.model.EntityRelationship
 import com.example.brain.core.model.EpistemicStatus
 import com.example.brain.core.model.HybridSearchResult
+import com.example.brain.core.model.KnowledgeAttachment
 import com.example.brain.core.model.KnowledgeRecord
 import com.example.brain.core.model.KnowledgeType
 import com.example.brain.core.model.NetworkMethod
@@ -38,20 +41,31 @@ import com.example.brain.protocol.McpJsonRpcHandler
 import com.example.brain.protocol.McpStreamableHttpServer
 import com.example.brain.protocol.QrCodeGenerator
 import com.example.brain.protocol.RestApiHandler
+import com.example.brain.storage.AttachmentBlobStore
+import com.example.brain.storage.BackupPayload
 import com.example.brain.storage.KnowledgeTransferCodec
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.Types
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.nio.file.Files
+import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * End-to-end automated security, MCP Streamable HTTP, granular authorization, scope isolation,
@@ -965,6 +979,653 @@ class BrainSecurityAndMcpTest {
         )
         assertEquals(403, denyCpCode)
     }
+
+    @Test
+    fun phase3EncryptedBrainVaultRoundTripAndTamperRejectionWork() {
+        val plaintextSnapshot = """
+            {
+              "schemaVersion": 2,
+              "personas": [{"id":"p1","name":"Nova","role":"Co-Founder"}],
+              "checkpoints": [{"id":"c1","llmSource":"Claude","sessionTitle":"Phase 3 Encryption"}],
+              "records": [{"id":"r1","title":"Zero Trust Manifesto","content":"Encrypt portable backups end to end."}]
+            }
+        """.trimIndent()
+
+        val encrypted = VaultCrypto.encrypt(plaintextSnapshot, "correct-horse-battery-99")
+        assertTrue(VaultCrypto.isEncryptedVault(encrypted))
+        assertFalse("Ciphertext must not expose persona name", encrypted.contains("Nova"))
+        assertFalse("Ciphertext must not expose record content", encrypted.contains("Zero Trust Manifesto"))
+
+        // Correct passphrase restores exact plaintext
+        val decrypted = VaultCrypto.decrypt(encrypted, "correct-horse-battery-99")
+        assertEquals(plaintextSnapshot, decrypted)
+
+        // Wrong passphrase must be rejected by AES-GCM authentication tag
+        var wrongPassFailed = false
+        try {
+            VaultCrypto.decrypt(encrypted, "wrong-passphrase-99")
+        } catch (_: SecurityException) {
+            wrongPassFailed = true
+        }
+        assertTrue("Wrong passphrase must fail decryption", wrongPassFailed)
+
+        // Tampered ciphertext must be rejected by AES-GCM authentication tag
+        val tampered = encrypted.replaceFirst("\"ciphertextBase64\": \"", "\"ciphertextBase64\": \"A")
+        var tamperFailed = false
+        try {
+            VaultCrypto.decrypt(tampered, "correct-horse-battery-99")
+        } catch (_: SecurityException) {
+            tamperFailed = true
+        }
+        assertTrue("Tampered ciphertext must fail decryption", tamperFailed)
+    }
+
+    @Test
+    fun phase3McpSseStreamAndSessionDeleteEnforceAuthAndScopeIsolation() = runBlocking {
+        // 1. Unauthenticated GET /mcp and DELETE /mcp must be rejected with 401
+        val unauthGet = Request.Builder().url(endpointUrl).get().build()
+        http.newCall(unauthGet).execute().use { assertEquals(401, it.code) }
+
+        val unauthDel = Request.Builder().url(endpointUrl).delete().build()
+        http.newCall(unauthDel).execute().use { assertEquals(401, it.code) }
+
+        val alphaAgent = store.createAccessProfile(
+            agentName = "Alpha SSE Listener",
+            preset = PermissionPreset.DEVELOPMENT_AGENT,
+            networkMethod = NetworkMethod.LOCAL_NETWORK,
+            permissions = PermissionPreset.DEVELOPMENT_AGENT.defaultPermissions,
+            scope = ScopeRestriction(allowedProjects = setOf("alpha")),
+            limits = AccessLimits(allowedCidrs = listOf("127.0.0.1/32")),
+            expiresAt = null,
+            allowedProtocol = AccessProtocol.MCP_STREAMABLE_HTTP
+        )
+        val secretAgent = store.createAccessProfile(
+            agentName = "Finance Writer",
+            preset = PermissionPreset.DEVELOPMENT_AGENT,
+            networkMethod = NetworkMethod.LOCAL_NETWORK,
+            permissions = PermissionPreset.DEVELOPMENT_AGENT.defaultPermissions,
+            scope = ScopeRestriction(allowedProjects = setOf("secret-finance")),
+            limits = AccessLimits(allowedCidrs = listOf("127.0.0.1/32")),
+            expiresAt = null,
+            allowedProtocol = AccessProtocol.MCP_STREAMABLE_HTTP
+        )
+
+        // 2. Open authenticated MCP SSE stream scoped strictly to "alpha"
+        val readyLatch = CountDownLatch(1)
+        val eventLatch = CountDownLatch(1)
+        val capturedFrames = StringBuilder()
+        val sseCallRef = AtomicReference<okhttp3.Call>()
+
+        val sseReq = Request.Builder()
+            .url(endpointUrl)
+            .header("Authorization", "Bearer ${alphaAgent.oneTimePlaintextToken}")
+            .header("Accept", "text/event-stream")
+            .header("Mcp-Session-Id", "sess-alpha-001")
+            .get()
+            .build()
+        val sseCall = http.newCall(sseReq)
+        sseCallRef.set(sseCall)
+
+        val readerThread = Thread {
+            runCatching {
+                sseCall.execute().use { resp ->
+                    assertEquals(200, resp.code)
+                    val reader = resp.body!!.charStream().buffered()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        synchronized(capturedFrames) { capturedFrames.appendLine(line) }
+                        if (line.contains("\"status\":\"connected\"")) readyLatch.countDown()
+                        if (line.contains("Alpha Live Memory")) {
+                            eventLatch.countDown()
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        readerThread.start()
+
+        assertTrue("MCP SSE stream should emit ready frame", readyLatch.await(4, TimeUnit.SECONDS))
+
+        // 3. Emit a cross-project mutation in "secret-finance" (must NOT leak to alpha SSE)
+        val (secCode, _) = postMcp(
+            """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remember","arguments":{"project_id":"secret-finance","title":"Confidential Merger","content":"Secret deal"}}}""",
+            token = secretAgent.oneTimePlaintextToken
+        )
+        assertEquals(200, secCode)
+
+        // 4. Emit an in-scope mutation in "alpha" (MUST stream to alpha SSE as JSON-RPC notification)
+        val (alphaCode, _) = postMcp(
+            """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"remember","arguments":{"project_id":"alpha","title":"Alpha Live Memory","content":"Live SSE works"}}}""",
+            token = alphaAgent.oneTimePlaintextToken
+        )
+        assertEquals(200, alphaCode)
+
+        assertTrue("Alpha SSE should receive in-scope notification", eventLatch.await(4, TimeUnit.SECONDS))
+        sseCallRef.get()?.cancel()
+        readerThread.join(2000)
+
+        val streamText = synchronized(capturedFrames) { capturedFrames.toString() }
+        assertTrue(streamText.contains("notifications/brain/event"))
+        assertTrue(streamText.contains("Alpha Live Memory"))
+        assertFalse("SSE stream must never leak out-of-scope project events", streamText.contains("Confidential Merger"))
+
+        // 5. Authenticated DELETE /mcp cleanly terminates session
+        val delReq = Request.Builder()
+            .url(endpointUrl)
+            .header("Authorization", "Bearer ${alphaAgent.oneTimePlaintextToken}")
+            .header("Mcp-Session-Id", "sess-alpha-001")
+            .delete()
+            .build()
+        http.newCall(delReq).execute().use { resp ->
+            assertEquals(200, resp.code)
+            val body = resp.body?.string().orEmpty()
+            assertTrue(body.contains("\"terminated\":true"))
+            assertTrue(body.contains("sess-alpha-001"))
+        }
+    }
+
+    @Test
+    fun phase3RestSseEventsAndScopedMetricsWork() = runBlocking {
+        // Unauthenticated requests rejected
+        val (unauthMetrics, _, _) = callRest("GET", "/api/v1/metrics")
+        assertEquals(401, unauthMetrics)
+        val unauthEventsReq = Request.Builder().url("$baseUrl/api/v1/events").get().build()
+        http.newCall(unauthEventsReq).execute().use { assertEquals(401, it.code) }
+
+        store.saveKnowledgeRecord(
+            projectId = "default",
+            folder = "/notes",
+            category = "dev",
+            title = "Default Scoped Metric Item",
+            content = "Visible to default agent.",
+            type = KnowledgeType.MEMORY,
+            epistemicStatus = EpistemicStatus.VERIFIED_FACT,
+            source = "manual",
+            originatingAgent = "local-user",
+            confidence = 1f,
+            tags = listOf("metrics")
+        )
+        store.saveKnowledgeRecord(
+            projectId = "secret-finance",
+            folder = "/private",
+            category = "finance",
+            title = "Hidden Finance Item",
+            content = "Must not be counted for default-scoped agent.",
+            type = KnowledgeType.MEMORY,
+            epistemicStatus = EpistemicStatus.VERIFIED_FACT,
+            source = "manual",
+            originatingAgent = "local-user",
+            confidence = 1f,
+            tags = listOf("finance")
+        )
+
+        val restAgent = store.createAccessProfile(
+            agentName = "REST Telemetry Client",
+            preset = PermissionPreset.DEVELOPMENT_AGENT,
+            networkMethod = NetworkMethod.LOCAL_NETWORK,
+            permissions = PermissionPreset.DEVELOPMENT_AGENT.defaultPermissions,
+            scope = ScopeRestriction(allowedProjects = setOf("default")),
+            limits = AccessLimits(allowedCidrs = listOf("127.0.0.1/32")),
+            expiresAt = null,
+            allowedProtocol = AccessProtocol.REST_API
+        )
+
+        // Scoped /api/v1/metrics counts only the 1 default-project record (not secret-finance)
+        val (metricsCode, metricsBody, _) = callRest("GET", "/api/v1/metrics", apiKey = restAgent.oneTimePlaintextToken)
+        assertEquals(200, metricsCode)
+        assertTrue(metricsBody.contains("\"scoped_records\":1"))
+
+        // Open REST SSE /api/v1/events and verify live continuity handoff event arrives
+        val readyLatch = CountDownLatch(1)
+        val handoffLatch = CountDownLatch(1)
+        val frames = StringBuilder()
+        val sseCall = http.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/events")
+                .header("X-API-Key", restAgent.oneTimePlaintextToken)
+                .get()
+                .build()
+        )
+        val readerThread = Thread {
+            runCatching {
+                sseCall.execute().use { resp ->
+                    assertEquals(200, resp.code)
+                    val reader = resp.body!!.charStream().buffered()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        synchronized(frames) { frames.appendLine(line) }
+                        if (line.contains("\"status\":\"connected\"")) readyLatch.countDown()
+                        if (line.contains("Phase 3 Live Sync")) {
+                            handoffLatch.countDown()
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        readerThread.start()
+        assertTrue("REST SSE should emit ready frame", readyLatch.await(4, TimeUnit.SECONDS))
+
+        val (cpCode, _, _) = callRest(
+            method = "POST",
+            path = "/api/v1/checkpoints",
+            apiKey = restAgent.oneTimePlaintextToken,
+            body = """{"project_id":"default","llm_source":"Gemini","session_title":"Phase 3 Live Sync","summary":"Streaming continuity handoff live."}"""
+        )
+        assertEquals(201, cpCode)
+        assertTrue("REST SSE should receive live continuity_updated event", handoffLatch.await(4, TimeUnit.SECONDS))
+
+        sseCall.cancel()
+        readerThread.join(2000)
+
+        val sseText = synchronized(frames) { frames.toString() }
+        assertTrue(sseText.contains("event: brain_event"))
+        assertTrue(sseText.contains("continuity_updated"))
+        assertTrue(sseText.contains("Phase 3 Live Sync"))
+    }
+
+    @Test
+    fun tokenSavingMcpNeedleSearchSliceAndBatchEnforceBudgetAndScopeIsolation() = runBlocking {
+        val fillerParagraph = "Routine operational boilerplate describing historical deployment logs, " +
+            "network telemetry retries, disk checkpoints, and archival retention schedules across regional clusters. ".repeat(14)
+
+        val haystackMarkdown = buildString {
+            appendLine("# Platform Engineering Runbook")
+            appendLine()
+            appendLine("## Legacy Migration Notes")
+            appendLine(fillerParagraph)
+            appendLine()
+            appendLine("## Secret Vault Tuning")
+            appendLine("- Primary cipher: AES-256-GCM with PBKDF2 120k iterations.")
+            appendLine("- Critical calibration needle: quantum-flux-7741 enables zero-downtime key rotation.")
+            appendLine()
+            appendLine("## Archival Diagnostics")
+            appendLine(fillerParagraph)
+        }
+
+        val (haystackDoc, _) = store.saveKnowledgeRecord(
+            projectId = "alpha",
+            folder = "/runbooks",
+            category = "ops",
+            title = "Platform Engineering Runbook",
+            content = haystackMarkdown,
+            type = KnowledgeType.DOCUMENT,
+            epistemicStatus = EpistemicStatus.VERIFIED_FACT,
+            source = "manual",
+            originatingAgent = "local-user",
+            confidence = 0.95f,
+            tags = listOf("vault", "ops")
+        )
+        val (secondAlphaDoc, _) = store.saveKnowledgeRecord(
+            projectId = "alpha",
+            folder = "/runbooks",
+            category = "ops",
+            title = "Secondary Cluster Checklist",
+            content = "# Checklist\n\n$fillerParagraph\n\nMentions quantum-flux-7741 briefly in staging notes.",
+            type = KnowledgeType.DOCUMENT,
+            epistemicStatus = EpistemicStatus.VERIFIED_FACT,
+            source = "manual",
+            originatingAgent = "local-user",
+            confidence = 0.85f,
+            tags = listOf("ops")
+        )
+        val (secretDoc, _) = store.saveKnowledgeRecord(
+            projectId = "secret-finance",
+            folder = "/private",
+            category = "finance",
+            title = "Confidential Payroll Override",
+            content = "# Payroll\nquantum-flux-7741 must never leak to alpha agents.",
+            type = KnowledgeType.DOCUMENT,
+            epistemicStatus = EpistemicStatus.VERIFIED_FACT,
+            source = "manual",
+            originatingAgent = "local-user",
+            confidence = 1f,
+            tags = listOf("finance")
+        )
+
+        val alphaAgent = store.createAccessProfile(
+            agentName = "Token-Smart OpenCode",
+            preset = PermissionPreset.DEVELOPMENT_AGENT,
+            networkMethod = NetworkMethod.LOCAL_NETWORK,
+            permissions = PermissionPreset.DEVELOPMENT_AGENT.defaultPermissions,
+            scope = ScopeRestriction(allowedProjects = setOf("alpha")),
+            limits = AccessLimits(allowedCidrs = listOf("127.0.0.1/32")),
+            expiresAt = null,
+            allowedProtocol = AccessProtocol.MCP_STREAMABLE_HTTP
+        )
+
+        // 1. INDEX scan: ultra-lean headings only, zero body text, no secret-finance leak
+        val (idxCode, idxBody) = postMcp(
+            """{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"needle_search","arguments":{"query":"quantum-flux-7741","detail":"index","max_tokens":220}}}""",
+            token = alphaAgent.oneTimePlaintextToken
+        )
+        assertEquals(200, idxCode)
+        assertTrue(idxBody.contains("Platform Engineering Runbook"))
+        assertTrue(idxBody.contains("Secret Vault Tuning"))
+        assertFalse("Index mode must not dump full boilerplate body", idxBody.contains("Routine operational boilerplate"))
+        assertFalse("Scope isolation must hide secret-finance doc", idxBody.contains("Confidential Payroll Override"))
+
+        // 2. SNIPPET needle extraction under strict token budget
+        val (snipCode, snipBody) = postMcp(
+            """{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"needle_search","arguments":{"query":"quantum-flux-7741","detail":"snippet","max_tokens":260,"compact":true}}}""",
+            token = alphaAgent.oneTimePlaintextToken
+        )
+        assertEquals(200, snipCode)
+        assertTrue("Needle must be extracted cleanly", snipBody.contains("quantum-flux-7741"))
+        assertTrue("Section heading provenance must be included", snipBody.contains("Secret Vault Tuning"))
+        assertFalse("Unrelated boilerplate must be stripped to save tokens", snipBody.contains("Routine operational boilerplate"))
+        assertTrue("Response must report token_budget savings", snipBody.contains("tokens_saved"))
+
+        // 3. Surgical section slice: pull ONLY 'Secret Vault Tuning'
+        val (sliceCode, sliceBody) = postMcp(
+            """{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"get_record_slice","arguments":{"id":"${haystackDoc.id}","mode":"section","heading":"Secret Vault Tuning"}}}""",
+            token = alphaAgent.oneTimePlaintextToken
+        )
+        assertEquals(200, sliceCode)
+        assertTrue(sliceBody.contains("AES-256-GCM"))
+        assertTrue(sliceBody.contains("quantum-flux-7741"))
+        assertFalse("Other sections must not be returned", sliceBody.contains("Routine operational boilerplate"))
+
+        // 4. Out-of-scope slice must be denied (403)
+        val (deniedSliceCode, _) = postMcp(
+            """{"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"get_record_slice","arguments":{"id":"${secretDoc.id}","mode":"outline"}}}""",
+            token = alphaAgent.oneTimePlaintextToken
+        )
+        assertEquals(403, deniedSliceCode)
+
+        // 5. Batch fetch in 1 round-trip enforces scope isolation and token budget
+        val (batchCode, batchBody) = postMcp(
+            """{"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"name":"batch_get_records","arguments":{"ids":["${haystackDoc.id}","${secondAlphaDoc.id}","${secretDoc.id}"],"detail":"snippet","query":"quantum-flux-7741","max_tokens":200}}}""",
+            token = alphaAgent.oneTimePlaintextToken
+        )
+        assertEquals(200, batchCode)
+        assertTrue(batchBody.contains(secretDoc.id)) // listed in unavailable_ids
+        assertFalse("Secret content must never leak in batch fetch", batchBody.contains("Confidential Payroll Override"))
+        assertTrue(batchBody.contains("quantum-flux-7741"))
+    }
+
+    @Test
+    fun tokenSavingRestNeedleSliceBatchCompactMarkdownAndMetricsWork() = runBlocking {
+        val filler = "Verbose background architecture narrative covering legacy queue shards and metrics pipelines. ".repeat(15)
+        val (doc, _) = store.saveKnowledgeRecord(
+            projectId = "default",
+            folder = "/guides",
+            category = "architecture",
+            title = "Gateway Latency Guide",
+            content = "# Gateway Guide\n\n## Overview\n$filler\n\n## Exact Timeout Setting\nSet keepalive_timeout_ms=4250 for Cloudflare tunnels.\n\n## Appendix\n$filler",
+            type = KnowledgeType.DOCUMENT,
+            epistemicStatus = EpistemicStatus.VERIFIED_FACT,
+            source = "manual",
+            originatingAgent = "local-user",
+            confidence = 0.92f,
+            tags = listOf("gateway", "cloudflare")
+        )
+        val (hiddenDoc, _) = store.saveKnowledgeRecord(
+            projectId = "secret-finance",
+            folder = "/private",
+            category = "finance",
+            title = "Secret Timeout",
+            content = "keepalive_timeout_ms=4250 secret finance copy",
+            type = KnowledgeType.DOCUMENT,
+            epistemicStatus = EpistemicStatus.VERIFIED_FACT,
+            source = "manual",
+            originatingAgent = "local-user",
+            confidence = 1f,
+            tags = listOf("finance")
+        )
+
+        val restAgent = store.createAccessProfile(
+            agentName = "Token-Smart REST Agent",
+            preset = PermissionPreset.DEVELOPMENT_AGENT,
+            networkMethod = NetworkMethod.LOCAL_NETWORK,
+            permissions = PermissionPreset.DEVELOPMENT_AGENT.defaultPermissions,
+            scope = ScopeRestriction(allowedProjects = setOf("default")),
+            limits = AccessLimits(allowedCidrs = listOf("127.0.0.1/32")),
+            expiresAt = null,
+            allowedProtocol = AccessProtocol.REST_API
+        )
+
+        // 1. Compact Markdown needle search over REST
+        val (mdCode, mdBody, _) = callRest(
+            method = "POST",
+            path = "/api/v1/search/needle",
+            apiKey = restAgent.oneTimePlaintextToken,
+            body = """{"query":"keepalive_timeout_ms=4250","detail":"snippet","max_tokens":240,"format":"compact_md"}"""
+        )
+        assertEquals(200, mdCode)
+        assertTrue(mdBody.contains("BRAIN Needle Search"))
+        assertTrue(mdBody.contains("keepalive_timeout_ms=4250"))
+        assertFalse(mdBody.contains("Verbose background architecture narrative"))
+        assertFalse(mdBody.contains("Secret Timeout"))
+
+        // 2. Outline + exact line range slice over REST
+        val (outCode, outBody, _) = callRest(
+            method = "GET",
+            path = "/api/v1/records/${doc.id}/slice?mode=outline",
+            apiKey = restAgent.oneTimePlaintextToken
+        )
+        assertEquals(200, outCode)
+        assertTrue(outBody.contains("Exact Timeout Setting"))
+        assertFalse(outBody.contains("Verbose background architecture narrative"))
+
+        val (linesCode, linesBody, _) = callRest(
+            method = "GET",
+            path = "/api/v1/records/${doc.id}/slice?mode=lines&line_start=1&line_end=3",
+            apiKey = restAgent.oneTimePlaintextToken
+        )
+        assertEquals(200, linesCode)
+        assertTrue(linesBody.contains("# Gateway Guide"))
+        assertTrue(linesBody.contains("\"line_end\":3"))
+
+        // 3. Batch fetch in 1 REST call respects scope isolation
+        val (batchCode, batchBody, _) = callRest(
+            method = "POST",
+            path = "/api/v1/records/batch",
+            apiKey = restAgent.oneTimePlaintextToken,
+            body = """{"ids":["${doc.id}","${hiddenDoc.id}"],"detail":"index"}"""
+        )
+        assertEquals(200, batchCode)
+        assertTrue(batchBody.contains("\"returned_count\":1"))
+        assertFalse(batchBody.contains("Secret Timeout"))
+
+        // 4. Scoped metrics exposes live token_savings telemetry
+        val (metricsCode, metricsBody, _) = callRest(
+            method = "GET",
+            path = "/api/v1/metrics",
+            apiKey = restAgent.oneTimePlaintextToken
+        )
+        assertEquals(200, metricsCode)
+        assertTrue(metricsBody.contains("\"token_savings\""))
+        assertTrue(metricsBody.contains("\"tokens_saved\""))
+    }
+
+    @Test
+    fun attachmentsOptimizeDeduplicateAndRoundTripViaBackupAndEncryptedVault() = runBlocking {
+        val verboseSvg = buildString {
+            appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
+            appendLine("""<!-- Verbose editor comment repeated to verify stripping and GZIP savings -->""")
+            appendLine("""<svg xmlns="http://www.w3.org/2000/svg" width="800" height="400">""")
+            appendLine("""  <metadata><editor>DiagramTool v9</editor><author>Internal</author></metadata>""")
+            repeat(20) { idx ->
+                appendLine("""  <!-- padding comment block $idx for high compressibility -->""")
+            }
+            appendLine("""  <g id="nodes">""")
+            appendLine("""    <text x="10" y="20">Zero-Trust Gateway</text>""")
+            appendLine("""    <text x="10" y="50">Room FTS4 Vault</text>""")
+            appendLine("""  </g>""")
+            appendLine("""</svg>""")
+        }
+        val mermaidText = buildString {
+            appendLine("graph TD")
+            repeat(15) { i ->
+                appendLine("  Service$i[Microservice Node $i] --> Gateway[Zero Trust Auth Gateway]")
+            }
+        }
+
+        // 1. SVG optimization strips comments/metadata, extracts <text> labels, and compresses via GZIP
+        val (svgAtt, svgDedup) = store.saveAttachment(
+            rawBytes = verboseSvg.toByteArray(Charsets.UTF_8),
+            fileName = "system-architecture.svg",
+            originalMimeType = "image/svg+xml",
+            kind = AttachmentKind.DIAGRAM,
+            projectId = "default",
+            caption = "High-level gateway architecture"
+        )
+        assertFalse(svgDedup)
+        assertEquals(AttachmentKind.DIAGRAM, svgAtt.kind)
+        assertTrue("SVG must shrink significantly", svgAtt.storedBytes < svgAtt.originalBytes)
+        assertTrue("SVG should achieve >=40% savings", svgAtt.savingsPercent >= 40)
+        assertTrue(svgAtt.extractedText.contains("Zero-Trust Gateway"))
+        assertTrue(svgAtt.extractedText.contains("Room FTS4 Vault"))
+
+        // 2. Identical Mermaid diagram saved twice is content-addressed deduplicated (0 extra disk bytes)
+        val (mmd1, dedup1) = store.saveAttachment(
+            rawBytes = mermaidText.toByteArray(Charsets.UTF_8),
+            fileName = "flow-v1.mmd",
+            originalMimeType = "text/plain",
+            kind = AttachmentKind.DIAGRAM,
+            projectId = "default",
+            caption = "Request flow v1"
+        )
+        val (mmd2, dedup2) = store.saveAttachment(
+            rawBytes = mermaidText.toByteArray(Charsets.UTF_8),
+            fileName = "flow-copy.mmd",
+            originalMimeType = "text/plain",
+            kind = AttachmentKind.DIAGRAM,
+            projectId = "default",
+            caption = "Request flow copy"
+        )
+        assertFalse(dedup1)
+        assertTrue("Identical content must be deduplicated by SHA-256", dedup2)
+        assertEquals(mmd1.sha256, mmd2.sha256)
+        assertTrue("Mermaid text should be GZIP-compressed", mmd1.storedBytes < mmd1.originalBytes)
+
+        // 3. Export BackupPayload v3 + encrypt as .brainvault -> verify deduplicated attachmentBlobs
+        val backupJson = store.exportBackupJson(scope = null)
+        val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+        val parsedBackup = moshi.adapter(BackupPayload::class.java).fromJson(backupJson)
+        assertNotNull(parsedBackup)
+        assertEquals(3, parsedBackup!!.schemaVersion)
+        assertEquals(3, parsedBackup.attachments.size)
+        assertEquals("3 attachments share only 2 unique SHA-256 blobs in backup", 2, parsedBackup.attachmentBlobs.size)
+
+        val encryptedVault = VaultCrypto.encrypt(backupJson, "vault-attachments-pass-2026")
+        assertTrue(VaultCrypto.isEncryptedVault(encryptedVault))
+        val decryptedJson = VaultCrypto.decrypt(encryptedVault, "vault-attachments-pass-2026")
+
+        // 4. Wipe store & blobs, then restore from decrypted backup and verify exact content integrity
+        store.clearAttachmentsAndBlobsForTest()
+        assertTrue(store.getAllAttachments().isEmpty())
+
+        val importResult = store.importPortableJson(decryptedJson, defaultProjectId = "default", originatingAgent = "test")
+        assertTrue(importResult.success)
+        assertEquals(3, store.getAllAttachments().size)
+
+        val restoredMmd = store.getAttachmentById(mmd1.id)
+        assertNotNull(restoredMmd)
+        val restoredBytes = store.readAttachmentBytes(restoredMmd!!)
+        assertNotNull(restoredBytes)
+        assertArrayEquals(mermaidText.toByteArray(Charsets.UTF_8), restoredBytes)
+    }
+
+    @Test
+    fun mcpAndRestAttachmentEndpointsEnforceScopeTokenSavingsAndRawDownload() = runBlocking {
+        // Seed a confidential attachment in "secret-finance"
+        val (secretAtt, _) = store.saveAttachment(
+            rawBytes = "CONFIDENTIAL,REVENUE,9999999\n".repeat(10).toByteArray(Charsets.UTF_8),
+            fileName = "q4-revenue.csv",
+            originalMimeType = "text/csv",
+            kind = AttachmentKind.DOCUMENT_FILE,
+            projectId = "secret-finance",
+            caption = "Confidential revenue table"
+        )
+
+        val alphaProfile = store.createAccessProfile(
+            agentName = "Alpha Multimodal Agent",
+            preset = PermissionPreset.DEVELOPMENT_AGENT,
+            networkMethod = NetworkMethod.LOCAL_NETWORK,
+            permissions = PermissionPreset.DEVELOPMENT_AGENT.defaultPermissions + Permission.DELETE_DOCUMENTS,
+            scope = ScopeRestriction(allowedProjects = setOf("alpha")),
+            limits = AccessLimits(
+                allowedCidrs = listOf("127.0.0.1/32"),
+                maxWriteBytes = 64 * 1024,
+                requireApprovalForDestructive = true
+            ),
+            expiresAt = null,
+            allowedProtocol = AccessProtocol.BOTH
+        )
+
+        // 1. MCP attach_file inside allowed project "alpha" succeeds and compresses
+        val sampleDiagram = "graph LR; Client-->EdgeProxy; EdgeProxy-->BrainHost; ".repeat(8)
+        val (attachCode, attachBody) = postMcp(
+            """{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"attach_file","arguments":{"file_name":"edge.mmd","project_id":"alpha","kind":"DIAGRAM","caption":"Edge proxy topology","content_text":"$sampleDiagram"}}}""",
+            token = alphaProfile.oneTimePlaintextToken
+        )
+        assertEquals(200, attachCode)
+        assertTrue(attachBody.contains("edge.mmd"))
+        assertTrue(attachBody.contains("savings_percent"))
+
+        val alphaAtt = store.getAllAttachments(projectId = "alpha").first()
+
+        // 2. MCP list_attachments enforces scope (sees alpha, NEVER sees secret-finance)
+        val (listCode, listBody) = postMcp(
+            """{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"list_attachments","arguments":{}}}""",
+            token = alphaProfile.oneTimePlaintextToken
+        )
+        assertEquals(200, listCode)
+        assertTrue(listBody.contains("edge.mmd"))
+        assertFalse(listBody.contains("q4-revenue.csv"))
+
+        // 3. MCP get_attachment defaults to token-saving metadata + extracted_text (omits base64)
+        val (metaCode, metaBody) = postMcp(
+            """{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"get_attachment","arguments":{"id":"${alphaAtt.id}"}}}""",
+            token = alphaProfile.oneTimePlaintextToken
+        )
+        assertEquals(200, metaCode)
+        assertTrue(metaBody.contains("EdgeProxy"))
+        assertTrue(metaBody.contains("token_saving_hint"))
+        assertFalse("Default get_attachment must omit content_base64 to save tokens", metaBody.contains("content_base64"))
+
+        // 3b. Opt-in include_data=true delivers base64 payload on demand
+        val (dataCode, dataBody) = postMcp(
+            """{"jsonrpc":"2.0","id":1031,"method":"tools/call","params":{"name":"get_attachment","arguments":{"id":"${alphaAtt.id}","include_data":true}}}""",
+            token = alphaProfile.oneTimePlaintextToken
+        )
+        assertEquals(200, dataCode)
+        assertTrue(dataBody.contains("content_base64"))
+
+        // 4. Cross-project MCP get_attachment & REST /raw download blocked with 403
+        val (crossMcpCode, _) = postMcp(
+            """{"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"get_attachment","arguments":{"id":"${secretAtt.id}"}}}""",
+            token = alphaProfile.oneTimePlaintextToken
+        )
+        assertEquals(403, crossMcpCode)
+
+        val (crossRawCode, _, _) = callRest(
+            method = "GET",
+            path = "/api/v1/attachments/${secretAtt.id}/raw",
+            apiKey = alphaProfile.oneTimePlaintextToken
+        )
+        assertEquals(403, crossRawCode)
+
+        // 5. Authorized REST GET /api/v1/attachments/{id}/raw returns decompressed original bytes
+        val (rawCode, rawBody, _) = callRest(
+            method = "GET",
+            path = "/api/v1/attachments/${alphaAtt.id}/raw",
+            apiKey = alphaProfile.oneTimePlaintextToken
+        )
+        assertEquals(200, rawCode)
+        assertEquals(sampleDiagram, rawBody)
+
+        // 6. Destructive DELETE /api/v1/attachments/{id} is blocked when requireApprovalForDestructive=true
+        val (delCode, _, _) = callRest(
+            method = "DELETE",
+            path = "/api/v1/attachments/${alphaAtt.id}",
+            apiKey = alphaProfile.oneTimePlaintextToken
+        )
+        assertEquals(403, delCode)
+    }
 }
 
 private class InMemoryBrainStore(
@@ -982,6 +1643,15 @@ private class InMemoryBrainStore(
     private val approvals = mutableMapOf<String, PendingApproval>()
     private val personas = mutableMapOf<String, AgentPersona>()
     private val checkpoints = mutableMapOf<String, SessionCheckpoint>()
+    private val attachments = mutableMapOf<String, KnowledgeAttachment>()
+    private val blobDir = Files.createTempDirectory("brain_test_blobs_").toFile().apply { deleteOnExit() }
+    private val blobStore = AttachmentBlobStore(blobDir)
+    private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+
+    fun clearAttachmentsAndBlobsForTest() {
+        attachments.values.map { it.sha256 }.distinct().forEach { blobStore.deleteBlob(it) }
+        attachments.clear()
+    }
 
     override suspend fun getAllProjects(): List<Project> = projects.toList()
     override suspend fun getAllRecords(): List<KnowledgeRecord> = records.values.toList()
@@ -1204,7 +1874,50 @@ private class InMemoryBrainStore(
         return KnowledgeTransferCodec.exportMarkdownBundle(filtered)
     }
 
-    override suspend fun exportBackupJson(scope: ScopeRestriction?): String = "{}"
+    override suspend fun exportBackupJson(scope: ScopeRestriction?): String {
+        val scopedProjects = projects.filter { scope == null || scope.allowedProjects.isEmpty() || it.id in scope.allowedProjects }
+        val scopedRecords = records.values.filter { scope == null || scope.permitsRecord(it) }
+        val recIds = scopedRecords.map { it.id }.toSet()
+        val scopedRels = rels.filter { it.sourceId in recIds || it.targetId in recIds || scope == null }
+        val scopedPersonas = personas.values.filter { scope == null || scope.allowedProjects.isEmpty() || it.projectId in scope.allowedProjects }
+        val scopedCheckpoints = checkpoints.values.filter { scope == null || scope.allowedProjects.isEmpty() || it.projectId in scope.allowedProjects }
+        val scopedAttachments = attachments.values.filter { att ->
+            (scope == null || scope.allowedProjects.isEmpty() || att.projectId in scope.allowedProjects) &&
+                (att.recordId == null || scope == null || att.recordId in recIds)
+        }
+        val encoder = Base64.getEncoder()
+        val blobs = linkedMapOf<String, String>()
+        scopedAttachments.map { it.sha256 }.distinct().forEach { sha ->
+            blobStore.readRawStoredBytes(sha)?.let { blobs[sha] = encoder.encodeToString(it) }
+        }
+        val mapAdapter = moshi.adapter<Map<String, Any>>(
+            Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
+        )
+        val canonical = mapAdapter.toJson(
+            mapOf(
+                "projects" to scopedProjects.size,
+                "records" to scopedRecords.map { "${it.id}:${it.version}:${it.updatedAt}" },
+                "relationships" to scopedRels.map { it.id },
+                "personas" to scopedPersonas.map { "${it.id}:${it.updatedAt}" },
+                "checkpoints" to scopedCheckpoints.map { "${it.id}:${it.createdAt}" },
+                "attachments" to scopedAttachments.map { "${it.id}:${it.sha256}:${it.storedBytes}" }
+            )
+        )
+        val payload = BackupPayload(
+            schemaVersion = 3,
+            exportedAt = System.currentTimeMillis(),
+            checksumSha256 = TokenCrypto.sha256Hex(canonical),
+            projects = scopedProjects,
+            records = scopedRecords,
+            relationships = scopedRels,
+            versions = emptyList(),
+            personas = scopedPersonas,
+            checkpoints = scopedCheckpoints,
+            attachments = scopedAttachments,
+            attachmentBlobs = blobs
+        )
+        return moshi.adapter(BackupPayload::class.java).toJson(payload)
+    }
 
     override suspend fun importMarkdownContent(
         rawMarkdown: String,
@@ -1239,6 +1952,19 @@ private class InMemoryBrainStore(
         defaultProjectId: String,
         originatingAgent: String
     ): ImportResult {
+        if (rawJson.contains("\"checksumSha256\"")) {
+            val payload = moshi.adapter(BackupPayload::class.java).fromJson(rawJson)
+                ?: return ImportResult(false, 0, 0, "json", "Invalid backup payload")
+            val decoder = Base64.getDecoder()
+            payload.attachmentBlobs.forEach { (sha, b64) ->
+                blobStore.writeRawStoredBytes(sha, decoder.decode(b64))
+            }
+            payload.records.forEach { records[it.id] = it }
+            payload.personas.forEach { personas[it.id] = it }
+            payload.checkpoints.forEach { checkpoints[it.id] = it }
+            payload.attachments.forEach { attachments[it.id] = it }
+            return ImportResult(true, payload.records.size + payload.attachments.size, 0, "backup-v3", "Restored snapshot v${payload.schemaVersion}")
+        }
         val parsed = KnowledgeTransferCodec.parsePortableJson(rawJson, defaultProjectId)
         var conflictCount = 0
         parsed.forEach { item ->
@@ -1425,4 +2151,57 @@ private class InMemoryBrainStore(
     }
 
     override suspend fun deleteSessionCheckpoint(id: String): Boolean = checkpoints.remove(id) != null
+
+    override suspend fun getAllAttachments(projectId: String?, recordId: String?): List<KnowledgeAttachment> =
+        attachments.values
+            .filter { (projectId.isNullOrBlank() || it.projectId == projectId) && (recordId.isNullOrBlank() || it.recordId == recordId) }
+            .sortedByDescending { it.createdAt }
+
+    override suspend fun getAttachmentById(id: String): KnowledgeAttachment? = attachments[id]
+
+    override suspend fun saveAttachment(
+        rawBytes: ByteArray,
+        fileName: String,
+        originalMimeType: String,
+        kind: AttachmentKind,
+        projectId: String,
+        recordId: String?,
+        caption: String,
+        tags: List<String>
+    ): Pair<KnowledgeAttachment, Boolean> {
+        val resolvedKind = AttachmentBlobStore.inferKind(fileName, originalMimeType, kind)
+        val opt = blobStore.optimizeAndStore(rawBytes, fileName, originalMimeType, resolvedKind)
+        val att = KnowledgeAttachment(
+            id = UUID.randomUUID().toString(),
+            recordId = recordId,
+            projectId = projectId,
+            fileName = fileName,
+            kind = resolvedKind,
+            originalMimeType = originalMimeType.ifBlank { opt.storedMimeType },
+            mimeType = opt.storedMimeType,
+            compressionCodec = opt.compressionCodec,
+            originalBytes = opt.originalBytes,
+            storedBytes = opt.storedBytes,
+            sha256 = opt.sha256,
+            width = opt.width,
+            height = opt.height,
+            caption = caption,
+            extractedText = opt.extractedText,
+            tags = tags,
+            createdAt = System.currentTimeMillis()
+        )
+        attachments[att.id] = att
+        return att to opt.deduplicated
+    }
+
+    override suspend fun readAttachmentBytes(attachment: KnowledgeAttachment): ByteArray? =
+        blobStore.readDecompressedBytes(attachment.sha256, attachment.compressionCodec)
+
+    override suspend fun deleteAttachment(id: String): Boolean {
+        val existing = attachments.remove(id) ?: return false
+        if (attachments.values.none { it.sha256 == existing.sha256 }) {
+            blobStore.deleteBlob(existing.sha256)
+        }
+        return true
+    }
 }

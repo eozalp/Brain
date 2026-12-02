@@ -8,16 +8,23 @@ import com.example.brain.core.event.BrainEventBus
 import com.example.brain.core.model.AccessProfile
 import com.example.brain.core.model.AccessProtocol
 import com.example.brain.core.model.AgentPersona
+import com.example.brain.core.model.AttachmentKind
 import com.example.brain.core.model.AuditOutcome
 import com.example.brain.core.model.EpistemicStatus
+import com.example.brain.core.model.KnowledgeAttachment
 import com.example.brain.core.model.KnowledgeRecord
 import com.example.brain.core.model.KnowledgeType
 import com.example.brain.core.model.Permission
 import com.example.brain.core.model.SessionCheckpoint
+import com.example.brain.intelligence.DetailLevel
+import com.example.brain.intelligence.TokenEfficientRetrievalEngine
+import com.example.brain.intelligence.TokenSavingsTracker
 import com.example.brain.protocol.ContinuityBootstrapBuilder.toMap
+import com.example.brain.storage.AttachmentBlobStore
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import java.util.Base64
 import java.util.UUID
 
 data class McpDispatchResult(
@@ -38,6 +45,53 @@ class McpJsonRpcHandler(
     private val moshi: Moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
     private val mapType = Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
     private val mapAdapter = moshi.adapter<Map<String, Any?>>(mapType)
+
+    /**
+     * Authenticates MCP Streamable HTTP auxiliary transport methods (GET /mcp SSE stream
+     * and DELETE /mcp session close) using the same centralized AuthorizationEngine.
+     */
+    suspend fun authenticateMcpTransport(
+        bearerToken: String?,
+        clientIp: String,
+        action: String
+    ): AuthDecision {
+        val profiles = repository.getAllAccessProfiles()
+        val auth = authEngine.authenticateRequest(
+            bearerToken = bearerToken,
+            clientIp = clientIp,
+            profiles = profiles,
+            payloadBytes = 0,
+            requestedProtocol = AccessProtocol.MCP_STREAMABLE_HTTP
+        )
+        if (auth is AuthDecision.Denied) {
+            repository.logAudit(
+                actor = auth.profile?.agentName ?: "unauthenticated",
+                profileId = auth.profile?.id,
+                action = action,
+                toolName = action,
+                resourceId = null,
+                clientIp = clientIp,
+                outcome = AuditOutcome.DENIED,
+                reason = auth.reason,
+                bytesTransferred = 0
+            )
+            eventBus.emit(BrainEvent.SecurityAlert("MCP Stream Auth Denied", auth.reason))
+            return auth
+        }
+        val profile = (auth as AuthDecision.Allowed).profile
+        repository.logAudit(
+            actor = profile.agentName,
+            profileId = profile.id,
+            action = action,
+            toolName = action,
+            resourceId = null,
+            clientIp = clientIp,
+            outcome = AuditOutcome.ALLOWED,
+            reason = "Authorized $action",
+            bytesTransferred = 0
+        )
+        return auth
+    }
 
     suspend fun handleRequest(
         rawBody: String,
@@ -473,7 +527,7 @@ class McpJsonRpcHandler(
                 reason = "Executed $toolName",
                 bytesTransferred = rawBytes
             )
-            eventBus.emit(BrainEvent.ToolInvoked(profile.agentName, toolName, allowed = true))
+            eventBus.emit(BrainEvent.ToolInvoked(profile.agentName, toolName, allowed = true, projectId = targetProject))
             val textJson = mapAdapter.toJson(payload)
             val mcpToolResult = mapOf(
                 "content" to listOf(mapOf("type" to "text", "text" to textJson)),
@@ -533,6 +587,15 @@ class McpJsonRpcHandler(
                     tags = args.strList("tags"),
                     changeSummary = "Stored via MCP remember"
                 )
+                eventBus.emit(
+                    BrainEvent.KnowledgeMutated(
+                        actor = profile.agentName,
+                        projectId = saved.projectId,
+                        recordId = saved.id,
+                        title = saved.title,
+                        operation = "remember"
+                    )
+                )
                 mapOf(
                     "record_id" to saved.id,
                     "version" to saved.version,
@@ -573,11 +636,33 @@ class McpJsonRpcHandler(
                     semanticEnabled = semantic,
                     limit = limit
                 )
-                mapOf(
-                    "query" to query,
-                    "semantic_used" to semantic,
-                    "results" to results.map { it.record.toSummaryMap(it.totalScore) }
-                )
+                val detailRaw = args.str("detail")
+                val maxTokens = args.num("max_tokens")?.toInt()
+                val compact = args.bool("compact")
+                val minScore = args.num("min_score")?.toFloat() ?: 0f
+                if (detailRaw != null || maxTokens != null || compact || minScore > 0f) {
+                    val detail = DetailLevel.parse(detailRaw, DetailLevel.SNIPPET)
+                    val packed = TokenEfficientRetrievalEngine.packResults(
+                        query = query,
+                        results = results,
+                        detail = detail,
+                        maxTokens = maxTokens,
+                        minScore = minScore,
+                        compact = compact
+                    )
+                    mapOf(
+                        "query" to query,
+                        "semantic_used" to semantic,
+                        "token_budget" to packed.budget.toMap(),
+                        "results" to packed.hits.map { it.toProtocolMap(detail, compact) }
+                    )
+                } else {
+                    mapOf(
+                        "query" to query,
+                        "semantic_used" to semantic,
+                        "results" to results.map { it.record.toSummaryMap(it.totalScore) }
+                    )
+                }
             }
 
             "update_memory" -> updateScopedRecord(profile, args, expectedType = KnowledgeType.MEMORY)
@@ -590,6 +675,17 @@ class McpJsonRpcHandler(
                     throw SecurityException("Memory '$recordId' is outside allowed scope")
                 }
                 val deleted = repository.deleteKnowledgeRecord(recordId)
+                if (deleted) {
+                    eventBus.emit(
+                        BrainEvent.KnowledgeMutated(
+                            actor = profile.agentName,
+                            projectId = existing.projectId,
+                            recordId = existing.id,
+                            title = existing.title,
+                            operation = "delete"
+                        )
+                    )
+                }
                 mapOf("deleted" to deleted, "id" to recordId)
             }
 
@@ -608,6 +704,15 @@ class McpJsonRpcHandler(
                     tags = args.strList("tags"),
                     changeSummary = "Created via MCP create_document"
                 )
+                eventBus.emit(
+                    BrainEvent.KnowledgeMutated(
+                        actor = profile.agentName,
+                        projectId = saved.projectId,
+                        recordId = saved.id,
+                        title = saved.title,
+                        operation = "create_document"
+                    )
+                )
                 mapOf("record_id" to saved.id, "version" to saved.version, "conflicts_detected" to conflicts.size)
             }
 
@@ -623,11 +728,33 @@ class McpJsonRpcHandler(
                     semanticEnabled = semantic,
                     limit = limit
                 )
-                mapOf(
-                    "query" to query,
-                    "semantic_used" to semantic,
-                    "results" to results.map { it.record.toSummaryMap(it.totalScore) }
-                )
+                val detailRaw = args.str("detail")
+                val maxTokens = args.num("max_tokens")?.toInt()
+                val compact = args.bool("compact")
+                val minScore = args.num("min_score")?.toFloat() ?: 0f
+                if (detailRaw != null || maxTokens != null || compact || minScore > 0f) {
+                    val detail = DetailLevel.parse(detailRaw, DetailLevel.SNIPPET)
+                    val packed = TokenEfficientRetrievalEngine.packResults(
+                        query = query,
+                        results = results,
+                        detail = detail,
+                        maxTokens = maxTokens,
+                        minScore = minScore,
+                        compact = compact
+                    )
+                    mapOf(
+                        "query" to query,
+                        "semantic_used" to semantic,
+                        "token_budget" to packed.budget.toMap(),
+                        "results" to packed.hits.map { it.toProtocolMap(detail, compact) }
+                    )
+                } else {
+                    mapOf(
+                        "query" to query,
+                        "semantic_used" to semantic,
+                        "results" to results.map { it.record.toSummaryMap(it.totalScore) }
+                    )
+                }
             }
 
             "update_document" -> updateScopedRecord(profile, args, expectedType = KnowledgeType.DOCUMENT)
@@ -747,12 +874,37 @@ class McpJsonRpcHandler(
                     projectId = args.str("project_id"),
                     semanticEnabled = semantic,
                     limit = limit
-                )
-                mapOf(
-                    "agent" to profile.agentName,
-                    "scope" to profile.scope.summary(),
-                    "items" to results.map { it.record.toSummaryMap(it.totalScore) }
-                )
+                ).filter { canReadRecordType(profile, it.record.type) }
+                val detailRaw = args.str("detail")
+                val maxTokens = args.num("max_tokens")?.toInt()
+                val format = args.str("format")?.lowercase()
+                val compact = args.bool("compact")
+                if (detailRaw != null || maxTokens != null || format == "compact_md" || compact) {
+                    val detail = DetailLevel.parse(detailRaw, DetailLevel.SNIPPET)
+                    val packed = TokenEfficientRetrievalEngine.packResults(
+                        query = query,
+                        results = results,
+                        detail = detail,
+                        maxTokens = maxTokens ?: 800,
+                        compact = compact
+                    )
+                    buildMap {
+                        put("agent", profile.agentName)
+                        put("scope", profile.scope.summary())
+                        put("token_budget", packed.budget.toMap())
+                        if (format == "compact_md") {
+                            put("compact_markdown", packed.compactMarkdown)
+                        } else {
+                            put("items", packed.hits.map { it.toProtocolMap(detail, compact) })
+                        }
+                    }
+                } else {
+                    mapOf(
+                        "agent" to profile.agentName,
+                        "scope" to profile.scope.summary(),
+                        "items" to results.map { it.record.toSummaryMap(it.totalScore) }
+                    )
+                }
             }
 
             "get_agent_history" -> {
@@ -778,7 +930,8 @@ class McpJsonRpcHandler(
                     "protocol_version" to McpToolRegistry.MCP_PROTOCOL_VERSION,
                     "total_records" to repository.getAllRecords().size,
                     "open_conflicts" to repository.getOpenConflicts().size,
-                    "projects" to repository.getAllProjects().size
+                    "projects" to repository.getAllProjects().size,
+                    "token_savings" to TokenSavingsTracker.currentSnapshot().toMap()
                 )
             }
 
@@ -857,6 +1010,14 @@ class McpJsonRpcHandler(
                         updatedAt = System.currentTimeMillis()
                     )
                 )
+                eventBus.emit(
+                    BrainEvent.ContinuityUpdated(
+                        actor = profile.agentName,
+                        projectId = updated.projectId,
+                        kind = "persona",
+                        summary = "Updated AI character '${updated.name}'"
+                    )
+                )
                 mapOf("saved" to true, "persona" to updated.toMap())
             }
 
@@ -878,12 +1039,248 @@ class McpJsonRpcHandler(
                         createdAt = System.currentTimeMillis()
                     )
                 )
+                eventBus.emit(
+                    BrainEvent.ContinuityUpdated(
+                        actor = profile.agentName,
+                        projectId = checkpoint.projectId,
+                        kind = "handoff",
+                        summary = "${checkpoint.llmSource}: ${checkpoint.sessionTitle}"
+                    )
+                )
                 mapOf(
                     "checkpoint_id" to checkpoint.id,
                     "status" to "saved",
                     "checkpoint" to checkpoint.toMap(),
                     "message" to "Handoff preserved. The next LLM connecting to BRAIN will seamlessly resume from this checkpoint."
                 )
+            }
+
+            "needle_search" -> {
+                val query = args.str("query").orEmpty()
+                val detail = DetailLevel.parse(args.str("detail"), DetailLevel.SNIPPET)
+                val maxTokens = args.num("max_tokens")?.toInt() ?: 800
+                val limit = (args.num("limit")?.toInt() ?: 15).coerceAtMost(profile.limits.maxRetrievalItems)
+                val type = args.str("type")?.let { runCatching { KnowledgeType.valueOf(it.uppercase()) }.getOrNull() }
+                val epistemic = args.str("epistemic_status")?.let { runCatching { EpistemicStatus.valueOf(it.uppercase()) }.getOrNull() }
+                val minConfidence = args.num("min_confidence")?.toFloat()
+                val minScore = args.num("min_score")?.toFloat() ?: 0f
+                val maxSnippets = (args.num("max_snippets_per_record")?.toInt() ?: 2).coerceIn(1, 5)
+                val compact = args.bool("compact")
+                val format = args.str("format")?.lowercase() ?: "json"
+                val semantic = Permission.SEMANTIC_SEARCH in profile.permissions
+
+                val rawResults = repository.hybridSearch(
+                    query = query,
+                    scope = profile.scope,
+                    projectId = args.str("project_id"),
+                    type = type,
+                    semanticEnabled = semantic,
+                    limit = (limit * 2).coerceAtMost(profile.limits.maxRetrievalItems.coerceAtLeast(limit))
+                ).filter { canReadRecordType(profile, it.record.type) }.take(limit)
+
+                val packed = TokenEfficientRetrievalEngine.packResults(
+                    query = query,
+                    results = rawResults,
+                    detail = detail,
+                    maxTokens = maxTokens,
+                    minScore = minScore,
+                    tagsFilter = args.strList("tags"),
+                    epistemicFilter = epistemic,
+                    minConfidence = minConfidence,
+                    folderFilter = args.str("folder"),
+                    maxSnippetsPerRecord = maxSnippets,
+                    compact = compact
+                )
+
+                buildMap {
+                    put("query", query)
+                    put("semantic_used", semantic)
+                    put("token_budget", packed.budget.toMap())
+                    if (format == "compact_md") {
+                        put("compact_markdown", packed.compactMarkdown)
+                    } else {
+                        put("results", packed.hits.map { it.toProtocolMap(detail, compact) })
+                    }
+                }
+            }
+
+            "get_record_slice" -> {
+                val recordId = args.str("id") ?: throw IllegalArgumentException("Missing record id")
+                val rec = repository.getRecordById(recordId)
+                    ?: throw IllegalArgumentException("Record '$recordId' not found")
+                if (!canReadRecordType(profile, rec.type) ||
+                    authEngine.authorizeRecordAccess(profile, rec) is AuthDecision.Denied
+                ) {
+                    throw SecurityException("Record '$recordId' is outside allowed scope or permissions")
+                }
+                val slice = TokenEfficientRetrievalEngine.sliceRecord(
+                    record = rec,
+                    mode = args.str("mode") ?: "outline",
+                    heading = args.str("heading"),
+                    sectionIndex = args.num("section_index")?.toInt(),
+                    lineStart = args.num("line_start")?.toInt(),
+                    lineEnd = args.num("line_end")?.toInt(),
+                    maxTokens = args.num("max_tokens")?.toInt()
+                )
+                slice.toMap()
+            }
+
+            "batch_get_records" -> {
+                val ids = args.strList("ids").distinct().take(profile.limits.maxRetrievalItems.coerceAtMost(25))
+                if (ids.isEmpty()) throw IllegalArgumentException("Missing ids array")
+                val query = args.str("query").orEmpty()
+                val defaultDetail = if (query.isNotBlank()) DetailLevel.SNIPPET else DetailLevel.FULL
+                val detail = DetailLevel.parse(args.str("detail"), defaultDetail)
+                val maxTokens = args.num("max_tokens")?.toInt() ?: 1200
+                val compact = args.bool("compact")
+
+                val permittedRecords = mutableListOf<com.example.brain.core.model.HybridSearchResult>()
+                val deniedOrMissing = mutableListOf<String>()
+                for (id in ids) {
+                    val rec = repository.getRecordById(id)
+                    if (rec == null ||
+                        !canReadRecordType(profile, rec.type) ||
+                        authEngine.authorizeRecordAccess(profile, rec) is AuthDecision.Denied
+                    ) {
+                        deniedOrMissing += id
+                    } else {
+                        permittedRecords += com.example.brain.core.model.HybridSearchResult(
+                            record = rec,
+                            totalScore = 1f,
+                            ftsScore = 1f,
+                            semanticScore = 0f,
+                            graphScore = 0f,
+                            recencyScore = 1f,
+                            matchedRelations = 0
+                        )
+                    }
+                }
+                val packed = TokenEfficientRetrievalEngine.packResults(
+                    query = query,
+                    results = permittedRecords,
+                    detail = detail,
+                    maxTokens = maxTokens,
+                    compact = compact,
+                    recordTelemetry = false
+                )
+                TokenSavingsTracker.recordBatch(
+                    fullTokens = packed.budget.fullContentTokens,
+                    deliveredTokens = packed.budget.deliveredTokens
+                )
+                mapOf(
+                    "requested_count" to ids.size,
+                    "returned_count" to packed.hits.size,
+                    "unavailable_ids" to deniedOrMissing,
+                    "token_budget" to packed.budget.toMap(),
+                    "records" to packed.hits.map { it.toProtocolMap(detail, compact) }
+                )
+            }
+
+            "list_attachments" -> {
+                val requestedProject = args.str("project_id")
+                val recordId = args.str("record_id")
+                val kindFilter = args.str("kind")?.let { runCatching { AttachmentKind.valueOf(it.uppercase()) }.getOrNull() }
+                val limit = (args.num("limit")?.toInt() ?: 20).coerceIn(1, profile.limits.maxRetrievalItems)
+                val permittedRecordIds = authEngine.filterPermittedRecords(profile, repository.getAllRecords()).map { it.id }.toSet()
+                val items = repository.getAllAttachments(projectId = requestedProject, recordId = recordId)
+                    .filter { att ->
+                        val projOk = profile.scope.allowedProjects.isEmpty() || att.projectId in profile.scope.allowedProjects
+                        val recOk = att.recordId == null || att.recordId in permittedRecordIds
+                        val kindOk = kindFilter == null || att.kind == kindFilter
+                        projOk && recOk && kindOk
+                    }
+                    .take(limit)
+                val totalOriginal = items.sumOf { it.originalBytes }
+                val totalStored = items.sumOf { it.storedBytes }
+                mapOf(
+                    "count" to items.size,
+                    "storage_summary" to mapOf(
+                        "original_bytes" to totalOriginal,
+                        "stored_bytes" to totalStored,
+                        "saved_bytes" to (totalOriginal - totalStored).coerceAtLeast(0L)
+                    ),
+                    "attachments" to items.map { it.toMcpMap(includeExtractedText = false) }
+                )
+            }
+
+            "get_attachment" -> {
+                val id = args.str("id") ?: throw IllegalArgumentException("Missing attachment id")
+                val att = repository.getAttachmentById(id)
+                    ?: throw IllegalArgumentException("Attachment '$id' not found")
+                if (profile.scope.allowedProjects.isNotEmpty() && att.projectId !in profile.scope.allowedProjects) {
+                    throw SecurityException("Attachment '$id' is outside allowed project scope")
+                }
+                if (att.recordId != null) {
+                    val parent = repository.getRecordById(att.recordId)
+                    if (parent != null && authEngine.authorizeRecordAccess(profile, parent) is AuthDecision.Denied) {
+                        throw SecurityException("Attachment '$id' parent record is outside allowed scope")
+                    }
+                }
+                val includeData = args.bool("include_data")
+                buildMap {
+                    put("attachment", att.toMcpMap(includeExtractedText = true))
+                    if (includeData) {
+                        val bytes = repository.readAttachmentBytes(att)
+                            ?: throw IllegalStateException("Attachment blob missing for '$id'")
+                        put("content_base64", Base64.getEncoder().encodeToString(bytes))
+                        put("content_mime_type", att.mimeType)
+                    } else {
+                        put("token_saving_hint", "Binary payload omitted by default. Pass include_data=true or GET /api/v1/attachments/${att.id}/raw if you need the raw bytes.")
+                    }
+                }
+            }
+
+            "attach_file" -> {
+                val fileName = args.str("file_name") ?: throw IllegalArgumentException("Missing file_name")
+                val projectId = args.str("project_id") ?: defaultProject
+                val recordId = args.str("record_id")
+                if (recordId != null) {
+                    val parent = repository.getRecordById(recordId)
+                        ?: throw IllegalArgumentException("Parent record '$recordId' not found")
+                    if (authEngine.authorizeRecordAccess(profile, parent) is AuthDecision.Denied) {
+                        throw SecurityException("Parent record '$recordId' is outside allowed scope")
+                    }
+                }
+                val rawBytes = when {
+                    !args.str("content_base64").isNullOrBlank() -> runCatching {
+                        Base64.getDecoder().decode(args.str("content_base64")!!.trim())
+                    }.getOrElse { throw IllegalArgumentException("Invalid base64 content_base64") }
+                    args["content_text"] != null -> args["content_text"].toString().toByteArray(Charsets.UTF_8)
+                    else -> throw IllegalArgumentException("Provide either content_base64 or content_text")
+                }
+                if (rawBytes.size > profile.limits.maxWriteBytes) {
+                    throw SecurityException("Attachment raw size ${rawBytes.size} exceeds profile max ${profile.limits.maxWriteBytes} bytes")
+                }
+                val mimeType = args.str("mime_type").orEmpty()
+                val kindHint = args.str("kind")?.let { runCatching { AttachmentKind.valueOf(it.uppercase()) }.getOrNull() }
+                val kind = AttachmentBlobStore.inferKind(fileName, mimeType, kindHint)
+                val (saved, deduplicated) = repository.saveAttachment(
+                    rawBytes = rawBytes,
+                    fileName = fileName,
+                    originalMimeType = mimeType,
+                    kind = kind,
+                    projectId = projectId,
+                    recordId = recordId,
+                    caption = args.str("caption").orEmpty(),
+                    tags = args.strList("tags")
+                )
+                mapOf(
+                    "attachment" to saved.toMcpMap(includeExtractedText = false),
+                    "deduplicated" to deduplicated,
+                    "bytes_saved" to saved.bytesSaved,
+                    "savings_percent" to saved.savingsPercent
+                )
+            }
+
+            "delete_attachment" -> {
+                val id = args.str("id") ?: throw IllegalArgumentException("Missing attachment id")
+                val existing = repository.getAttachmentById(id)
+                    ?: throw IllegalArgumentException("Attachment '$id' not found")
+                if (profile.scope.allowedProjects.isNotEmpty() && existing.projectId !in profile.scope.allowedProjects) {
+                    throw SecurityException("Attachment '$id' is outside allowed project scope")
+                }
+                val deleted = repository.deleteAttachment(id)
+                mapOf("deleted" to deleted, "id" to id)
             }
 
             else -> throw IllegalArgumentException("Unsupported tool: $toolName")
@@ -941,11 +1338,49 @@ class McpJsonRpcHandler(
         if (score != null) put("score", score)
     }
 
+    private fun KnowledgeAttachment.toMcpMap(includeExtractedText: Boolean): Map<String, Any?> = buildMap {
+        put("id", id)
+        put("project_id", projectId)
+        if (recordId != null) put("record_id", recordId)
+        put("file_name", fileName)
+        put("kind", kind.name)
+        put("original_mime_type", originalMimeType)
+        put("stored_mime_type", mimeType)
+        put("compression_codec", compressionCodec)
+        put("original_bytes", originalBytes)
+        put("stored_bytes", storedBytes)
+        put("bytes_saved", bytesSaved)
+        put("savings_percent", savingsPercent)
+        put("sha256", sha256)
+        if (width != null && height != null) {
+            put("width", width)
+            put("height", height)
+        }
+        if (caption.isNotBlank()) put("caption", caption)
+        if (includeExtractedText && extractedText.isNotBlank()) put("extracted_text", extractedText)
+        put("tags", tags)
+        put("created_at", createdAt)
+    }
+
+    private fun canReadRecordType(profile: AccessProfile, type: KnowledgeType): Boolean = when (type) {
+        KnowledgeType.DOCUMENT -> Permission.READ_DOCUMENTS in profile.permissions
+        KnowledgeType.MEMORY -> Permission.READ_MEMORIES in profile.permissions
+        else -> Permission.READ_MEMORIES in profile.permissions ||
+            Permission.READ_DOCUMENTS in profile.permissions ||
+            Permission.RETRIEVE_CONTEXT in profile.permissions
+    }
+
     private fun parseEpistemic(raw: String?): EpistemicStatus =
         raw?.let { runCatching { EpistemicStatus.valueOf(it.uppercase()) }.getOrNull() }
             ?: EpistemicStatus.VERIFIED_FACT
 
     private fun Map<String, Any?>.str(key: String): String? = this[key]?.toString()?.takeIf { it.isNotBlank() }
+
+    private fun Map<String, Any?>.bool(key: String): Boolean = when (val v = this[key]) {
+        is Boolean -> v
+        is String -> v.equals("true", ignoreCase = true)
+        else -> false
+    }
 
     private fun Map<String, Any?>.num(key: String): Double? = when (val v = this[key]) {
         is Number -> v.toDouble()

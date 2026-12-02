@@ -2,17 +2,21 @@ package com.example.brain.ui
 
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.brain.BrainContainer
 import com.example.brain.core.ImportResult
+import com.example.brain.core.auth.VaultCrypto
+import com.example.brain.core.event.BrainEvent
 import com.example.brain.core.model.AccessLimits
 import com.example.brain.core.model.AccessProfile
 import com.example.brain.core.model.AccessProtocol
 import com.example.brain.core.model.AgentPersona
 import com.example.brain.core.model.AgentRecord
 import com.example.brain.core.model.ApprovalStatus
+import com.example.brain.core.model.AttachmentKind
 import com.example.brain.core.model.AuditLogEntry
 import com.example.brain.core.model.BindMode
 import com.example.brain.core.model.ConflictRecord
@@ -22,6 +26,7 @@ import com.example.brain.core.model.DuplicateCandidate
 import com.example.brain.core.model.EntityRelationship
 import com.example.brain.core.model.EpistemicStatus
 import com.example.brain.core.model.HybridSearchResult
+import com.example.brain.core.model.KnowledgeAttachment
 import com.example.brain.core.model.KnowledgeRecord
 import com.example.brain.core.model.KnowledgeType
 import com.example.brain.core.model.NetworkDiagnosticsInfo
@@ -38,11 +43,18 @@ import com.example.brain.core.model.ScopeRestriction
 import com.example.brain.core.model.ServerConfig
 import com.example.brain.core.model.ServerRuntimeState
 import com.example.brain.core.model.SessionCheckpoint
+import com.example.brain.intelligence.DetailLevel
+import com.example.brain.intelligence.NeedleSearchPackage
+import com.example.brain.intelligence.TokenEfficientRetrievalEngine
+import com.example.brain.intelligence.TokenSavingsSnapshot
+import com.example.brain.intelligence.TokenSavingsTracker
 import com.example.brain.protocol.ContinuityBootstrapBuilder
 import com.example.brain.protocol.NetworkDiagnostics
 import java.util.UUID
 import com.example.brain.service.McpServerService
+import com.example.brain.storage.AttachmentBlobStore
 import com.example.brain.storage.RestoreSummary
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,6 +74,23 @@ data class SecurityCheckResult(
     val name: String,
     val passed: Boolean,
     val detail: String
+)
+
+data class LiveEventItem(
+    val id: String,
+    val badge: String,
+    val title: String,
+    val detail: String,
+    val severity: String, // "info", "continuity", "success", "alert"
+    val timestamp: Long
+)
+
+data class PublicEndpointProbeState(
+    val isChecking: Boolean = false,
+    val reachable: Boolean? = null,
+    val latencyMs: Long? = null,
+    val testedUrl: String = "",
+    val message: String = ""
 )
 
 class BrainViewModel(
@@ -92,6 +121,8 @@ class BrainViewModel(
     val personas: StateFlow<List<AgentPersona>> = repo.personas
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val checkpoints: StateFlow<List<SessionCheckpoint>> = repo.checkpoints
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val attachments: StateFlow<List<KnowledgeAttachment>> = repo.attachments
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val serverConfig: StateFlow<ServerConfig> = container.settingsStore.configFlow
@@ -131,6 +162,20 @@ class BrainViewModel(
     private val _pluginProbeStatus = MutableStateFlow<Map<String, String>>(emptyMap())
     val pluginProbeStatus: StateFlow<Map<String, String>> = _pluginProbeStatus.asStateFlow()
 
+    private val _liveEvents = MutableStateFlow<List<LiveEventItem>>(emptyList())
+    val liveEvents: StateFlow<List<LiveEventItem>> = _liveEvents.asStateFlow()
+
+    private val _activeSseStreams = MutableStateFlow(0)
+    val activeSseStreams: StateFlow<Int> = _activeSseStreams.asStateFlow()
+
+    private val _publicEndpointProbe = MutableStateFlow(PublicEndpointProbeState())
+    val publicEndpointProbe: StateFlow<PublicEndpointProbeState> = _publicEndpointProbe.asStateFlow()
+
+    val tokenSavings: StateFlow<TokenSavingsSnapshot> = TokenSavingsTracker.snapshot
+
+    private val _needleSearchPackage = MutableStateFlow<NeedleSearchPackage?>(null)
+    val needleSearchPackage: StateFlow<NeedleSearchPackage?> = _needleSearchPackage.asStateFlow()
+
     init {
         viewModelScope.launch {
             repo.ensureInitialized()
@@ -139,6 +184,64 @@ class BrainViewModel(
         viewModelScope.launch {
             container.settingsStore.configFlow.collect { cfg ->
                 container.mcpServer.configureProtocols(cfg.mcpEnabled, cfg.restApiEnabled)
+            }
+        }
+        viewModelScope.launch {
+            container.eventBus.events.collect { event ->
+                val item = when (event) {
+                    is BrainEvent.ContinuityUpdated -> LiveEventItem(
+                        id = UUID.randomUUID().toString(),
+                        badge = if (event.kind == "persona") "CHARACTER" else "HANDOFF",
+                        title = "${event.actor} updated ${event.kind}",
+                        detail = "${event.summary} (project: ${event.projectId})",
+                        severity = "continuity",
+                        timestamp = event.timestamp
+                    )
+                    is BrainEvent.KnowledgeMutated -> LiveEventItem(
+                        id = UUID.randomUUID().toString(),
+                        badge = event.operation.uppercase(),
+                        title = "${event.actor} → ${event.title}",
+                        detail = "Knowledge graph updated in project '${event.projectId}'",
+                        severity = "success",
+                        timestamp = event.timestamp
+                    )
+                    is BrainEvent.SseClientChanged -> {
+                        _activeSseStreams.value = event.activeStreams
+                        LiveEventItem(
+                            id = UUID.randomUUID().toString(),
+                            badge = "${event.protocol} SSE",
+                            title = "${event.agentName} ${if (event.connected) "subscribed" else "disconnected"}",
+                            detail = "${event.activeStreams} active real-time stream(s)",
+                            severity = "info",
+                            timestamp = event.timestamp
+                        )
+                    }
+                    is BrainEvent.ToolInvoked -> LiveEventItem(
+                        id = UUID.randomUUID().toString(),
+                        badge = if (event.allowed) "TOOL" else "DENIED",
+                        title = "${event.agentName} → ${event.toolName}",
+                        detail = if (event.allowed) "Authorized execution" else "Blocked by zero-trust policy",
+                        severity = if (event.allowed) "info" else "alert",
+                        timestamp = event.timestamp
+                    )
+                    is BrainEvent.SecurityAlert -> LiveEventItem(
+                        id = UUID.randomUUID().toString(),
+                        badge = "SECURITY",
+                        title = event.title,
+                        detail = event.detail,
+                        severity = "alert",
+                        timestamp = event.timestamp
+                    )
+                    is BrainEvent.ServerStateChanged -> LiveEventItem(
+                        id = UUID.randomUUID().toString(),
+                        badge = if (event.running) "ONLINE" else "OFFLINE",
+                        title = if (event.running) "Host server started" else "Host server stopped",
+                        detail = event.endpoint.ifBlank { "Idle" },
+                        severity = if (event.running) "success" else "info",
+                        timestamp = event.timestamp
+                    )
+                }
+                _liveEvents.value = (listOf(item) + _liveEvents.value).take(50)
             }
         }
     }
@@ -186,6 +289,143 @@ class BrainViewModel(
             container.settingsStore.updateConfig(config)
             container.mcpServer.configureProtocols(config.mcpEnabled, config.restApiEnabled)
             _statusBanner.value = "Host configuration saved"
+        }
+    }
+
+    /**
+     * One-tap phone preparation for Tailscale Funnel or Cloudflare Tunnel:
+     * configures bind mode, ensures at least one protocol is enabled, and starts/rebinds the host.
+     */
+    fun prepareHostForTunnel(requiredBindMode: BindMode) {
+        viewModelScope.launch {
+            val current = serverConfig.value
+            val updated = current.copy(
+                bindMode = requiredBindMode,
+                mcpEnabled = if (!current.mcpEnabled && !current.restApiEnabled) true else current.mcpEnabled,
+                restApiEnabled = if (!current.mcpEnabled && !current.restApiEnabled) true else current.restApiEnabled
+            )
+            container.settingsStore.updateConfig(updated)
+            container.mcpServer.configureProtocols(updated.mcpEnabled, updated.restApiEnabled)
+
+            val desiredHost = requiredBindMode.bindHost
+            val stateNow = serverState.value
+            val needsRestart = !stateNow.isRunning ||
+                stateNow.port != updated.port ||
+                (requiredBindMode != BindMode.LOOPBACK && stateNow.boundAddress == "127.0.0.1")
+
+            if (needsRestart) {
+                if (stateNow.isRunning) {
+                    runCatching { McpServerService.stop(context) }
+                    container.mcpServer.stop()
+                }
+                runCatching {
+                    McpServerService.start(context, desiredHost, updated.port)
+                }.onFailure {
+                    runCatching { container.mcpServer.start(desiredHost, updated.port) }
+                }
+            }
+            refreshNetworkDiagnostics()
+            _statusBanner.value = "Phone ready on ${requiredBindMode.label} (port ${updated.port})"
+        }
+    }
+
+    /**
+     * Saves the public HTTPS tunnel URL and performs a live /health reachability verification.
+     */
+    fun saveAndTestPublicUrl(rawUrl: String) {
+        val trimmed = rawUrl.trim().trimEnd('/')
+        if (trimmed.isBlank()) {
+            _publicEndpointProbe.value = PublicEndpointProbeState(
+                reachable = false,
+                message = "Paste your https:// Tailscale Funnel or Cloudflare Tunnel URL first."
+            )
+            return
+        }
+        val normalized = if (trimmed.startsWith("https://", ignoreCase = true) ||
+            trimmed.startsWith("http://", ignoreCase = true)
+        ) {
+            trimmed
+        } else {
+            "https://$trimmed"
+        }
+        if (!normalized.startsWith("https://", ignoreCase = true)) {
+            _publicEndpointProbe.value = PublicEndpointProbeState(
+                reachable = false,
+                testedUrl = normalized,
+                message = "Public links must use https:// (TLS). Never expose cleartext http:// directly."
+            )
+            _statusBanner.value = "Public URL must start with https://"
+            return
+        }
+
+        viewModelScope.launch {
+            val updated = serverConfig.value.copy(publicProxyBaseUrl = normalized)
+            container.settingsStore.updateConfig(updated)
+            _publicEndpointProbe.value = PublicEndpointProbeState(
+                isChecking = true,
+                testedUrl = normalized,
+                message = "Testing live HTTPS reachability to $normalized/health..."
+            )
+
+            val probe = withContext(Dispatchers.IO) {
+                val client = OkHttpClient.Builder()
+                    .connectTimeout(6, TimeUnit.SECONDS)
+                    .readTimeout(8, TimeUnit.SECONDS)
+                    .build()
+                val startNs = System.nanoTime()
+                runCatching {
+                    val req = Request.Builder()
+                        .url("$normalized/health")
+                        .get()
+                        .header("Accept", "application/json")
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                        val body = resp.body?.string().orEmpty()
+                        val isBrain = body.contains("\"service\":\"brain\"", ignoreCase = true) ||
+                            body.contains("BRAIN", ignoreCase = true)
+                        if (resp.isSuccessful && isBrain) {
+                            PublicEndpointProbeState(
+                                isChecking = false,
+                                reachable = true,
+                                latencyMs = latencyMs,
+                                testedUrl = normalized,
+                                message = "Brain is live on the internet ($latencyMs ms). Ready for Claude, ChatGPT, Gemini, or OpenCode!"
+                            )
+                        } else if (resp.isSuccessful) {
+                            PublicEndpointProbeState(
+                                isChecking = false,
+                                reachable = false,
+                                latencyMs = latencyMs,
+                                testedUrl = normalized,
+                                message = "Reached $normalized (HTTP ${resp.code}), but response wasn't Brain /health. Check tunnel target port (${updated.port})."
+                            )
+                        } else {
+                            PublicEndpointProbeState(
+                                isChecking = false,
+                                reachable = false,
+                                latencyMs = latencyMs,
+                                testedUrl = normalized,
+                                message = "Tunnel returned HTTP ${resp.code}. Make sure Brain Server is started on port ${updated.port} and tunnel target matches."
+                            )
+                        }
+                    }
+                }.getOrElse { err ->
+                    PublicEndpointProbeState(
+                        isChecking = false,
+                        reachable = false,
+                        testedUrl = normalized,
+                        message = "Could not reach $normalized (${err.message ?: "connection failed"}). Confirm the tunnel command is running."
+                    )
+                }
+            }
+
+            _publicEndpointProbe.value = probe
+            _statusBanner.value = if (probe.reachable == true) {
+                "Public HTTPS link verified live (${probe.latencyMs} ms)"
+            } else {
+                "Public URL saved — tunnel not reachable yet"
+            }
         }
     }
 
@@ -390,15 +630,25 @@ class BrainViewModel(
         query: String,
         projectId: String? = null,
         type: KnowledgeType? = null,
-        semanticEnabled: Boolean = true
+        semanticEnabled: Boolean = true,
+        detail: DetailLevel = DetailLevel.SNIPPET,
+        maxTokens: Int? = 800
     ) {
         viewModelScope.launch {
-            _searchResults.value = repo.hybridSearch(
+            val hits = repo.hybridSearch(
                 query = query,
                 projectId = projectId,
                 type = type,
                 semanticEnabled = semanticEnabled,
                 limit = 30
+            )
+            _searchResults.value = hits
+            _needleSearchPackage.value = TokenEfficientRetrievalEngine.packResults(
+                query = query,
+                results = hits,
+                detail = detail,
+                maxTokens = maxTokens,
+                recordTelemetry = false
             )
         }
     }
@@ -674,11 +924,60 @@ class BrainViewModel(
         viewModelScope.launch {
             val summary = withContext(Dispatchers.IO) {
                 runCatching {
-                    val json = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
                         ?: error("Unable to read backup file")
-                    repo.restoreBackupJson(json)
+                    if (VaultCrypto.isEncryptedVault(raw)) {
+                        RestoreSummary(
+                            valid = false,
+                            projectsRestored = 0,
+                            recordsRestored = 0,
+                            relationshipsRestored = 0,
+                            message = "This file is an encrypted .brainvault. Use 'Decrypt & Restore' and enter your vault passphrase.",
+                            wasEncrypted = true
+                        )
+                    } else {
+                        repo.restoreBackupJson(raw)
+                    }
                 }.getOrElse {
                     RestoreSummary(false, 0, 0, 0, "Read error: ${it.message}")
+                }
+            }
+            _lastRestoreSummary.value = summary
+            _statusBanner.value = summary.message
+        }
+    }
+
+    fun exportEncryptedVaultToUri(uri: Uri, passphrase: String) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val encrypted = repo.exportEncryptedVault(passphrase)
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(encrypted.toByteArray(Charsets.UTF_8))
+                    } ?: error("Unable to open destination file")
+                    encrypted.length
+                }
+            }
+            _statusBanner.value = result.fold(
+                onSuccess = { "Encrypted Brain Vault exported ($it bytes, AES-256-GCM)" },
+                onFailure = { "Encrypted export failed: ${it.message}" }
+            )
+        }
+    }
+
+    fun restoreEncryptedVaultFromUri(uri: Uri, passphrase: String) {
+        viewModelScope.launch {
+            val summary = withContext(Dispatchers.IO) {
+                runCatching {
+                    val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                        ?: error("Unable to read vault file")
+                    if (VaultCrypto.isEncryptedVault(raw)) {
+                        repo.restoreEncryptedVault(raw, passphrase)
+                    } else {
+                        repo.restoreBackupJson(raw)
+                    }
+                }.getOrElse {
+                    RestoreSummary(false, 0, 0, 0, "Decrypt error: ${it.message}", wasEncrypted = true)
                 }
             }
             _lastRestoreSummary.value = summary
@@ -802,6 +1101,83 @@ class BrainViewModel(
             val passedCount = results.count { it.passed }
             _statusBanner.value = "Security self-test finished: $passedCount/${results.size} checks passed"
         }
+    }
+
+    fun observeAttachmentsForRecord(recordId: String): Flow<List<KnowledgeAttachment>> =
+        repo.observeAttachmentsForRecord(recordId)
+
+    fun getAttachmentBlobFile(sha256: String): File = repo.getAttachmentBlobFile(sha256)
+
+    fun attachUri(
+        uri: Uri,
+        kindHint: AttachmentKind,
+        projectId: String,
+        recordId: String?,
+        caption: String
+    ) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val mime = context.contentResolver.getType(uri).orEmpty()
+                    val displayName = queryDisplayName(uri) ?: "attachment-${System.currentTimeMillis()}"
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                        val max = AttachmentBlobStore.MAX_INPUT_BYTES
+                        val buffer = ByteArray(16 * 1024)
+                        val out = java.io.ByteArrayOutputStream()
+                        var total = 0
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read == -1) break
+                            total += read
+                            if (total > max) {
+                                error("File exceeds 20 MB safety ceiling")
+                            }
+                            out.write(buffer, 0, read)
+                        }
+                        out.toByteArray()
+                    } ?: error("Unable to open selected file")
+
+                    repo.saveAttachment(
+                        rawBytes = bytes,
+                        fileName = displayName,
+                        originalMimeType = mime,
+                        kind = kindHint,
+                        projectId = projectId,
+                        recordId = recordId,
+                        caption = caption
+                    )
+                }
+            }
+            _statusBanner.value = result.fold(
+                onSuccess = { (att, dedup) ->
+                    val orig = AttachmentBlobStore.formatBytes(att.originalBytes)
+                    val stored = AttachmentBlobStore.formatBytes(att.storedBytes)
+                    val dedupTag = if (dedup) " • Deduplicated (0 B added)" else " • Saved ${att.savingsPercent}%"
+                    "Attached ${att.fileName}: $orig → $stored (${att.compressionCodec})$dedupTag"
+                },
+                onFailure = { "Attach failed: ${it.message}" }
+            )
+        }
+    }
+
+    fun deleteAttachment(id: String) {
+        viewModelScope.launch {
+            val removed = withContext(Dispatchers.IO) { repo.deleteAttachment(id) }
+            if (removed) {
+                _statusBanner.value = "Attachment removed and unreferenced storage reclaimed."
+            }
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment?.substringAfterLast('/')
     }
 
     class Factory(private val container: BrainContainer) : ViewModelProvider.Factory {

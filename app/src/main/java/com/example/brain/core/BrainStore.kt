@@ -152,6 +152,22 @@ interface BrainStore {
     suspend fun getSessionCheckpoints(projectId: String? = null, limit: Int = 10): List<com.example.brain.core.model.SessionCheckpoint>
     suspend fun saveSessionCheckpoint(checkpoint: com.example.brain.core.model.SessionCheckpoint): com.example.brain.core.model.SessionCheckpoint
     suspend fun deleteSessionCheckpoint(id: String): Boolean
+
+    // Storage-Optimized Multimodal Attachments (Pictures, Diagrams, Relevant Files)
+    suspend fun getAllAttachments(projectId: String? = null, recordId: String? = null): List<com.example.brain.core.model.KnowledgeAttachment>
+    suspend fun getAttachmentById(id: String): com.example.brain.core.model.KnowledgeAttachment?
+    suspend fun saveAttachment(
+        rawBytes: ByteArray,
+        fileName: String,
+        originalMimeType: String,
+        kind: com.example.brain.core.model.AttachmentKind,
+        projectId: String = "default",
+        recordId: String? = null,
+        caption: String = "",
+        tags: List<String> = emptyList()
+    ): Pair<com.example.brain.core.model.KnowledgeAttachment, Boolean>
+    suspend fun readAttachmentBytes(attachment: com.example.brain.core.model.KnowledgeAttachment): ByteArray?
+    suspend fun deleteAttachment(id: String): Boolean
 }
 
 

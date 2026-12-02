@@ -8,23 +8,31 @@ import com.example.brain.core.event.BrainEventBus
 import com.example.brain.core.model.AccessProfile
 import com.example.brain.core.model.AccessProtocol
 import com.example.brain.core.model.AgentPersona
+import com.example.brain.core.model.AttachmentKind
 import com.example.brain.core.model.AuditOutcome
 import com.example.brain.core.model.EpistemicStatus
+import com.example.brain.core.model.KnowledgeAttachment
 import com.example.brain.core.model.KnowledgeRecord
 import com.example.brain.core.model.KnowledgeType
 import com.example.brain.core.model.Permission
 import com.example.brain.core.model.SessionCheckpoint
+import com.example.brain.intelligence.DetailLevel
+import com.example.brain.intelligence.TokenEfficientRetrievalEngine
+import com.example.brain.intelligence.TokenSavingsTracker
 import com.example.brain.protocol.ContinuityBootstrapBuilder.toMap
+import com.example.brain.storage.AttachmentBlobStore
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import java.net.URLDecoder
+import java.util.Base64
 import java.util.UUID
 
 data class RestDispatchResult(
     val httpStatus: Int,
     val contentType: String = "application/json; charset=utf-8",
-    val body: String
+    val body: String,
+    val rawBytes: ByteArray? = null
 )
 
 /**
@@ -40,6 +48,56 @@ class RestApiHandler(
     private val moshi: Moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
     private val mapType = Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
     private val mapAdapter = moshi.adapter<Map<String, Any?>>(mapType)
+
+    /**
+     * Authenticates REST API SSE streaming (`GET /api/v1/events`) via X-API-Key or Bearer token.
+     */
+    suspend fun authenticateRestStream(
+        apiKey: String?,
+        clientIp: String
+    ): AuthDecision {
+        val profiles = store.getAllAccessProfiles()
+        val auth = authEngine.authenticateRequest(
+            bearerToken = apiKey,
+            clientIp = clientIp,
+            profiles = profiles,
+            payloadBytes = 0,
+            requestedProtocol = AccessProtocol.REST_API
+        )
+        if (auth is AuthDecision.Denied) {
+            store.logAudit(
+                actor = auth.profile?.agentName ?: "unauthenticated",
+                profileId = auth.profile?.id,
+                action = "rest.events.auth",
+                toolName = "GET /api/v1/events",
+                resourceId = null,
+                clientIp = clientIp,
+                outcome = AuditOutcome.DENIED,
+                reason = auth.reason,
+                bytesTransferred = 0
+            )
+            eventBus.emit(BrainEvent.SecurityAlert("REST SSE Auth Denied", auth.reason))
+            return auth
+        }
+        val profile = (auth as AuthDecision.Allowed).profile
+        val permCheck = authEngine.authorizePermissions(
+            profile = profile,
+            requiredAnyOf = setOf(Permission.READ_SERVER_STATUS, Permission.RETRIEVE_CONTEXT, Permission.READ_MEMORIES)
+        )
+        if (permCheck is AuthDecision.Denied) return permCheck
+        store.logAudit(
+            actor = profile.agentName,
+            profileId = profile.id,
+            action = "rest.events.connect",
+            toolName = "GET /api/v1/events",
+            resourceId = null,
+            clientIp = clientIp,
+            outcome = AuditOutcome.ALLOWED,
+            reason = "Authorized REST SSE live event stream",
+            bytesTransferred = 0
+        )
+        return auth
+    }
 
     suspend fun handleRequest(
         method: String,
@@ -216,6 +274,14 @@ class RestApiHandler(
                         updatedAt = System.currentTimeMillis()
                     )
                 )
+                eventBus.emit(
+                    BrainEvent.ContinuityUpdated(
+                        actor = profile.agentName,
+                        projectId = saved.projectId,
+                        kind = "persona",
+                        summary = "Updated AI character '${saved.name}'"
+                    )
+                )
                 RestDispatchResult(200, body = json(mapOf("saved" to true, "persona" to saved.toMap())))
             }
 
@@ -265,6 +331,14 @@ class RestApiHandler(
                         createdAt = System.currentTimeMillis()
                     )
                 )
+                eventBus.emit(
+                    BrainEvent.ContinuityUpdated(
+                        actor = profile.agentName,
+                        projectId = saved.projectId,
+                        kind = "handoff",
+                        summary = "${saved.llmSource}: ${saved.sessionTitle}"
+                    )
+                )
                 RestDispatchResult(
                     201,
                     body = json(
@@ -295,6 +369,41 @@ class RestApiHandler(
                             "expires_at" to profile.expiresAt,
                             "rate_limit_per_minute" to profile.limits.rateLimitPerMinute,
                             "guide_url" to "/api/v1/guide"
+                        )
+                    )
+                )
+            }
+
+            method == "GET" && path == "/api/v1/metrics" -> {
+                val check = authEngine.authorizePermissions(
+                    profile = profile,
+                    requiredAnyOf = setOf(Permission.READ_SERVER_STATUS, Permission.RETRIEVE_CONTEXT, Permission.READ_MEMORIES)
+                )
+                if (check is AuthDecision.Denied) return denied(check)
+                val allowedProjects = profile.scope.allowedProjects
+                val scopedRecords = authEngine.filterPermittedRecords(profile, store.getAllRecords())
+                val scopedProjects = store.getAllProjects().filter { allowedProjects.isEmpty() || it.id in allowedProjects }
+                val scopedPersonas = store.getAllPersonas().filter { allowedProjects.isEmpty() || it.projectId in allowedProjects }
+                val scopedCheckpoints = store.getSessionCheckpoints(limit = 50).filter { allowedProjects.isEmpty() || it.projectId in allowedProjects }
+                val recordIds = scopedRecords.map { it.id }.toSet()
+                val scopedConflicts = store.getOpenConflicts().count {
+                    it.primaryRecordId in recordIds || it.conflictingRecordId in recordIds
+                }
+                RestDispatchResult(
+                    200,
+                    body = json(
+                        mapOf(
+                            "service" to "brain",
+                            "protocol_version" to McpToolRegistry.MCP_PROTOCOL_VERSION,
+                            "agent" to profile.agentName,
+                            "scope" to profile.scope.summary(),
+                            "scoped_projects" to scopedProjects.size,
+                            "scoped_records" to scopedRecords.size,
+                            "scoped_personas" to scopedPersonas.size,
+                            "scoped_checkpoints" to scopedCheckpoints.size,
+                            "open_conflicts" to scopedConflicts,
+                            "token_savings" to TokenSavingsTracker.currentSnapshot().toMap(),
+                            "server_time_ms" to System.currentTimeMillis()
                         )
                     )
                 )
@@ -362,6 +471,90 @@ class RestApiHandler(
                         .map { it.toRestMap() }
                 }
                 RestDispatchResult(200, body = json(mapOf("count" to results.size, "records" to results)))
+            }
+
+            method == "GET" && path.startsWith("/api/v1/records/") && path.endsWith("/slice") -> {
+                val id = path.removePrefix("/api/v1/records/").removeSuffix("/slice")
+                val check = authEngine.authorizePermissions(
+                    profile,
+                    setOf(Permission.READ_DOCUMENTS, Permission.READ_MEMORIES, Permission.RETRIEVE_CONTEXT)
+                )
+                if (check is AuthDecision.Denied) return denied(check)
+                val rec = store.getRecordById(id) ?: return RestDispatchResult(404, body = json(mapOf("error" to "Record not found")))
+                if (!canReadRecordType(profile, rec.type)) {
+                    return RestDispatchResult(403, body = json(mapOf("error" to "Missing permission to read ${rec.type.name} records")))
+                }
+                val scopeCheck = authEngine.authorizeRecordAccess(profile, rec)
+                if (scopeCheck is AuthDecision.Denied) return denied(scopeCheck)
+                val slice = TokenEfficientRetrievalEngine.sliceRecord(
+                    record = rec,
+                    mode = query["mode"] ?: "outline",
+                    heading = query["heading"],
+                    sectionIndex = query["section_index"]?.toIntOrNull(),
+                    lineStart = query["line_start"]?.toIntOrNull(),
+                    lineEnd = query["line_end"]?.toIntOrNull(),
+                    maxTokens = query["max_tokens"]?.toIntOrNull()
+                )
+                RestDispatchResult(200, body = json(slice.toMap()))
+            }
+
+            method == "POST" && path == "/api/v1/records/batch" -> {
+                val payload = parseJsonMap(body) ?: return badRequest("Invalid JSON body")
+                val check = authEngine.authorizePermissions(
+                    profile,
+                    setOf(Permission.READ_DOCUMENTS, Permission.READ_MEMORIES, Permission.RETRIEVE_CONTEXT)
+                )
+                if (check is AuthDecision.Denied) return denied(check)
+                val ids = payload.strList("ids").distinct().take(profile.limits.maxRetrievalItems.coerceAtMost(25))
+                if (ids.isEmpty()) return badRequest("Missing 'ids' array")
+                val q = payload.str("query").orEmpty()
+                val defaultDetail = if (q.isNotBlank()) DetailLevel.SNIPPET else DetailLevel.FULL
+                val detail = DetailLevel.parse(payload.str("detail"), defaultDetail)
+                val maxTokens = payload.num("max_tokens")?.toInt() ?: 1200
+                val compact = payload.bool("compact")
+
+                val permitted = mutableListOf<com.example.brain.core.model.HybridSearchResult>()
+                val unavailable = mutableListOf<String>()
+                for (id in ids) {
+                    val rec = store.getRecordById(id)
+                    if (rec == null ||
+                        !canReadRecordType(profile, rec.type) ||
+                        authEngine.authorizeRecordAccess(profile, rec) is AuthDecision.Denied
+                    ) {
+                        unavailable += id
+                    } else {
+                        permitted += com.example.brain.core.model.HybridSearchResult(
+                            record = rec,
+                            totalScore = 1f,
+                            ftsScore = 1f,
+                            semanticScore = 0f,
+                            graphScore = 0f,
+                            recencyScore = 1f,
+                            matchedRelations = 0
+                        )
+                    }
+                }
+                val packed = TokenEfficientRetrievalEngine.packResults(
+                    query = q,
+                    results = permitted,
+                    detail = detail,
+                    maxTokens = maxTokens,
+                    compact = compact,
+                    recordTelemetry = false
+                )
+                TokenSavingsTracker.recordBatch(packed.budget.fullContentTokens, packed.budget.deliveredTokens)
+                RestDispatchResult(
+                    200,
+                    body = json(
+                        mapOf(
+                            "requested_count" to ids.size,
+                            "returned_count" to packed.hits.size,
+                            "unavailable_ids" to unavailable,
+                            "token_budget" to packed.budget.toMap(),
+                            "records" to packed.hits.map { it.toProtocolMap(detail, compact) }
+                        )
+                    )
+                )
             }
 
             method == "GET" && path.startsWith("/api/v1/records/") -> {
@@ -558,6 +751,68 @@ class RestApiHandler(
                 )
             }
 
+            method == "POST" && path == "/api/v1/search/needle" -> {
+                val payload = parseJsonMap(body) ?: return badRequest("Invalid JSON body")
+                val check = authEngine.authorizePermissions(
+                    profile = profile,
+                    requiredAnyOf = setOf(Permission.SEARCH_KNOWLEDGE),
+                    targetProjectId = payload.str("project_id")
+                )
+                if (check is AuthDecision.Denied) return denied(check)
+                val queryText = payload.str("query").orEmpty()
+                val detail = DetailLevel.parse(payload.str("detail"), DetailLevel.SNIPPET)
+                val maxTokens = payload.num("max_tokens")?.toInt() ?: 800
+                val limit = (payload.num("limit")?.toInt() ?: 15).coerceAtMost(profile.limits.maxRetrievalItems)
+                val type = payload.str("type")?.let { runCatching { KnowledgeType.valueOf(it.uppercase()) }.getOrNull() }
+                val epistemic = payload.str("epistemic_status")?.let { runCatching { EpistemicStatus.valueOf(it.uppercase()) }.getOrNull() }
+                val minConfidence = payload.num("min_confidence")?.toFloat()
+                val minScore = payload.num("min_score")?.toFloat() ?: 0f
+                val maxSnippets = (payload.num("max_snippets_per_record")?.toInt() ?: 2).coerceIn(1, 5)
+                val compact = payload.bool("compact")
+                val format = payload.str("format")?.lowercase() ?: "json"
+                val semantic = Permission.SEMANTIC_SEARCH in profile.permissions
+
+                val rawResults = store.hybridSearch(
+                    query = queryText,
+                    scope = profile.scope,
+                    projectId = payload.str("project_id"),
+                    type = type,
+                    semanticEnabled = semantic,
+                    limit = (limit * 2).coerceAtMost(profile.limits.maxRetrievalItems.coerceAtLeast(limit))
+                ).filter { canReadRecordType(profile, it.record.type) }.take(limit)
+
+                val packed = TokenEfficientRetrievalEngine.packResults(
+                    query = queryText,
+                    results = rawResults,
+                    detail = detail,
+                    maxTokens = maxTokens,
+                    minScore = minScore,
+                    tagsFilter = payload.strList("tags"),
+                    epistemicFilter = epistemic,
+                    minConfidence = minConfidence,
+                    folderFilter = payload.str("folder"),
+                    maxSnippetsPerRecord = maxSnippets,
+                    compact = compact
+                )
+
+                if (format == "compact_md") {
+                    RestDispatchResult(200, contentType = "text/markdown; charset=utf-8", body = packed.compactMarkdown)
+                } else {
+                    RestDispatchResult(
+                        200,
+                        body = json(
+                            mapOf(
+                                "query" to queryText,
+                                "semantic_used" to semantic,
+                                "count" to packed.hits.size,
+                                "token_budget" to packed.budget.toMap(),
+                                "results" to packed.hits.map { it.toProtocolMap(detail, compact) }
+                            )
+                        )
+                    )
+                }
+            }
+
             method == "POST" && path == "/api/v1/search" -> {
                 val payload = parseJsonMap(body) ?: return badRequest("Invalid JSON body")
                 val check = authEngine.authorizePermissions(
@@ -578,17 +833,46 @@ class RestApiHandler(
                     semanticEnabled = semantic,
                     limit = limit
                 )
-                RestDispatchResult(
-                    200,
-                    body = json(
-                        mapOf(
-                            "query" to queryText,
-                            "semantic_used" to semantic,
-                            "count" to results.size,
-                            "results" to results.map { it.record.toRestMap(it.totalScore) }
+                val detailRaw = payload.str("detail")
+                val maxTokens = payload.num("max_tokens")?.toInt()
+                val compact = payload.bool("compact")
+                val minScore = payload.num("min_score")?.toFloat() ?: 0f
+                if (detailRaw != null || maxTokens != null || compact || minScore > 0f) {
+                    val detail = DetailLevel.parse(detailRaw, DetailLevel.SNIPPET)
+                    val packed = TokenEfficientRetrievalEngine.packResults(
+                        query = queryText,
+                        results = results.filter { canReadRecordType(profile, it.record.type) },
+                        detail = detail,
+                        maxTokens = maxTokens,
+                        minScore = minScore,
+                        tagsFilter = payload.strList("tags"),
+                        compact = compact
+                    )
+                    RestDispatchResult(
+                        200,
+                        body = json(
+                            mapOf(
+                                "query" to queryText,
+                                "semantic_used" to semantic,
+                                "count" to packed.hits.size,
+                                "token_budget" to packed.budget.toMap(),
+                                "results" to packed.hits.map { it.toProtocolMap(detail, compact) }
+                            )
                         )
                     )
-                )
+                } else {
+                    RestDispatchResult(
+                        200,
+                        body = json(
+                            mapOf(
+                                "query" to queryText,
+                                "semantic_used" to semantic,
+                                "count" to results.size,
+                                "results" to results.map { it.record.toRestMap(it.totalScore) }
+                            )
+                        )
+                    )
+                }
             }
 
             method == "GET" && path == "/api/v1/relationships" -> {
@@ -700,6 +984,173 @@ class RestApiHandler(
                 )
             }
 
+            method == "GET" && path == "/api/v1/attachments" -> {
+                val requestedProject = query["project_id"]
+                val check = authEngine.authorizePermissions(
+                    profile = profile,
+                    requiredAnyOf = setOf(Permission.READ_DOCUMENTS, Permission.READ_MEMORIES, Permission.RETRIEVE_CONTEXT),
+                    targetProjectId = requestedProject
+                )
+                if (check is AuthDecision.Denied) return denied(check)
+                val kindFilter = query["kind"]?.let { runCatching { AttachmentKind.valueOf(it.uppercase()) }.getOrNull() }
+                val limit = (query["limit"]?.toIntOrNull() ?: 25).coerceIn(1, profile.limits.maxRetrievalItems)
+                val permittedRecordIds = authEngine.filterPermittedRecords(profile, store.getAllRecords()).map { it.id }.toSet()
+                val list = store.getAllAttachments(projectId = requestedProject, recordId = query["record_id"])
+                    .filter { att ->
+                        val projOk = profile.scope.allowedProjects.isEmpty() || att.projectId in profile.scope.allowedProjects
+                        val recOk = att.recordId == null || att.recordId in permittedRecordIds
+                        val kindOk = kindFilter == null || att.kind == kindFilter
+                        projOk && recOk && kindOk
+                    }
+                    .take(limit)
+                val origTotal = list.sumOf { it.originalBytes }
+                val storedTotal = list.sumOf { it.storedBytes }
+                RestDispatchResult(
+                    200,
+                    body = json(
+                        mapOf(
+                            "count" to list.size,
+                            "storage_summary" to mapOf(
+                                "original_bytes" to origTotal,
+                                "stored_bytes" to storedTotal,
+                                "saved_bytes" to (origTotal - storedTotal).coerceAtLeast(0L)
+                            ),
+                            "attachments" to list.map { it.toRestMap(includeExtractedText = false) }
+                        )
+                    )
+                )
+            }
+
+            method == "POST" && path == "/api/v1/attachments" -> {
+                val payload = parseJsonMap(body) ?: return badRequest("Invalid JSON body")
+                val projectId = payload.str("project_id") ?: profile.scope.allowedProjects.firstOrNull() ?: "default"
+                val check = authEngine.authorizePermissions(
+                    profile = profile,
+                    requiredAnyOf = setOf(Permission.CREATE_DOCUMENTS, Permission.WRITE_MEMORIES),
+                    targetProjectId = projectId,
+                    payloadBytes = body.toByteArray(Charsets.UTF_8).size,
+                    isWrite = true
+                )
+                if (check is AuthDecision.Denied) return denied(check)
+
+                val fileName = payload.str("file_name") ?: return badRequest("Missing file_name")
+                val recordId = payload.str("record_id")
+                if (recordId != null) {
+                    val parent = store.getRecordById(recordId)
+                        ?: return RestDispatchResult(404, body = json(mapOf("error" to "Parent record '$recordId' not found")))
+                    val scopeCheck = authEngine.authorizeRecordAccess(profile, parent)
+                    if (scopeCheck is AuthDecision.Denied) return denied(scopeCheck)
+                }
+                val rawBytes = when {
+                    !payload.str("content_base64").isNullOrBlank() -> runCatching {
+                        Base64.getDecoder().decode(payload.str("content_base64")!!.trim())
+                    }.getOrElse { return badRequest("Invalid base64 in content_base64") }
+                    payload["content_text"] != null -> payload["content_text"].toString().toByteArray(Charsets.UTF_8)
+                    else -> return badRequest("Provide either content_base64 or content_text")
+                }
+                if (rawBytes.size > profile.limits.maxWriteBytes) {
+                    return RestDispatchResult(413, body = json(mapOf("error" to "Attachment exceeds max write limit (${profile.limits.maxWriteBytes} bytes)")))
+                }
+                val mimeType = payload.str("mime_type").orEmpty()
+                val kindHint = payload.str("kind")?.let { runCatching { AttachmentKind.valueOf(it.uppercase()) }.getOrNull() }
+                val kind = AttachmentBlobStore.inferKind(fileName, mimeType, kindHint)
+                val (saved, deduplicated) = store.saveAttachment(
+                    rawBytes = rawBytes,
+                    fileName = fileName,
+                    originalMimeType = mimeType,
+                    kind = kind,
+                    projectId = projectId,
+                    recordId = recordId,
+                    caption = payload.str("caption").orEmpty(),
+                    tags = payload.strList("tags")
+                )
+                RestDispatchResult(
+                    201,
+                    body = json(
+                        mapOf(
+                            "attachment" to saved.toRestMap(includeExtractedText = true),
+                            "deduplicated" to deduplicated,
+                            "bytes_saved" to saved.bytesSaved,
+                            "savings_percent" to saved.savingsPercent
+                        )
+                    )
+                )
+            }
+
+            method == "GET" && path.startsWith("/api/v1/attachments/") && path.endsWith("/raw") -> {
+                val id = path.removePrefix("/api/v1/attachments/").removeSuffix("/raw")
+                val att = store.getAttachmentById(id)
+                    ?: return RestDispatchResult(404, body = json(mapOf("error" to "Attachment '$id' not found")))
+                val check = authEngine.authorizePermissions(
+                    profile = profile,
+                    requiredAnyOf = setOf(Permission.READ_DOCUMENTS, Permission.READ_MEMORIES, Permission.RETRIEVE_CONTEXT),
+                    targetProjectId = att.projectId
+                )
+                if (check is AuthDecision.Denied) return denied(check)
+                if (att.recordId != null) {
+                    val parent = store.getRecordById(att.recordId)
+                    if (parent != null) {
+                        val scopeCheck = authEngine.authorizeRecordAccess(profile, parent)
+                        if (scopeCheck is AuthDecision.Denied) return denied(scopeCheck)
+                    }
+                }
+                val bytes = store.readAttachmentBytes(att)
+                    ?: return RestDispatchResult(404, body = json(mapOf("error" to "Stored blob missing for '$id'")))
+                RestDispatchResult(
+                    httpStatus = 200,
+                    contentType = att.mimeType,
+                    body = "",
+                    rawBytes = bytes
+                )
+            }
+
+            method == "GET" && path.startsWith("/api/v1/attachments/") -> {
+                val id = path.removePrefix("/api/v1/attachments/")
+                val att = store.getAttachmentById(id)
+                    ?: return RestDispatchResult(404, body = json(mapOf("error" to "Attachment '$id' not found")))
+                val check = authEngine.authorizePermissions(
+                    profile = profile,
+                    requiredAnyOf = setOf(Permission.READ_DOCUMENTS, Permission.READ_MEMORIES, Permission.RETRIEVE_CONTEXT),
+                    targetProjectId = att.projectId
+                )
+                if (check is AuthDecision.Denied) return denied(check)
+                if (att.recordId != null) {
+                    val parent = store.getRecordById(att.recordId)
+                    if (parent != null) {
+                        val scopeCheck = authEngine.authorizeRecordAccess(profile, parent)
+                        if (scopeCheck is AuthDecision.Denied) return denied(scopeCheck)
+                    }
+                }
+                val includeData = query["include_data"]?.equals("true", ignoreCase = true) == true
+                val response = buildMap<String, Any?> {
+                    put("attachment", att.toRestMap(includeExtractedText = true))
+                    put("raw_url", "/api/v1/attachments/${att.id}/raw")
+                    if (includeData) {
+                        val bytes = store.readAttachmentBytes(att)
+                        if (bytes != null) {
+                            put("content_base64", Base64.getEncoder().encodeToString(bytes))
+                        }
+                    }
+                }
+                RestDispatchResult(200, body = json(response))
+            }
+
+            method == "DELETE" && path.startsWith("/api/v1/attachments/") -> {
+                val id = path.removePrefix("/api/v1/attachments/")
+                val att = store.getAttachmentById(id)
+                    ?: return RestDispatchResult(404, body = json(mapOf("error" to "Attachment '$id' not found")))
+                val check = authEngine.authorizePermissions(
+                    profile = profile,
+                    requiredAnyOf = setOf(Permission.DELETE_DOCUMENTS, Permission.DELETE_MEMORIES),
+                    targetProjectId = att.projectId,
+                    isWrite = true,
+                    isDestructive = true
+                )
+                if (check is AuthDecision.Denied) return denied(check)
+                val deleted = store.deleteAttachment(id)
+                RestDispatchResult(200, body = json(mapOf("deleted" to deleted, "id" to id)))
+            }
+
             else -> RestDispatchResult(
                 404,
                 body = json(
@@ -747,7 +1198,44 @@ class RestApiHandler(
         if (score != null) put("score", score)
     }
 
+    private fun KnowledgeAttachment.toRestMap(includeExtractedText: Boolean): Map<String, Any?> = buildMap {
+        put("id", id)
+        put("project_id", projectId)
+        if (recordId != null) put("record_id", recordId)
+        put("file_name", fileName)
+        put("kind", kind.name)
+        put("original_mime_type", originalMimeType)
+        put("stored_mime_type", mimeType)
+        put("compression_codec", compressionCodec)
+        put("original_bytes", originalBytes)
+        put("stored_bytes", storedBytes)
+        put("bytes_saved", bytesSaved)
+        put("savings_percent", savingsPercent)
+        put("sha256", sha256)
+        if (width != null && height != null) {
+            put("width", width)
+            put("height", height)
+        }
+        if (caption.isNotBlank()) put("caption", caption)
+        if (includeExtractedText && extractedText.isNotBlank()) put("extracted_text", extractedText)
+        put("tags", tags)
+        put("created_at", createdAt)
+    }
+
+    private fun canReadRecordType(profile: AccessProfile, type: KnowledgeType): Boolean = when (type) {
+        KnowledgeType.DOCUMENT -> Permission.READ_DOCUMENTS in profile.permissions
+        KnowledgeType.MEMORY -> Permission.READ_MEMORIES in profile.permissions
+        else -> Permission.READ_MEMORIES in profile.permissions ||
+            Permission.READ_DOCUMENTS in profile.permissions ||
+            Permission.RETRIEVE_CONTEXT in profile.permissions
+    }
+
     private fun Map<String, Any?>.str(key: String): String? = this[key]?.toString()?.takeIf { it.isNotBlank() }
+    private fun Map<String, Any?>.bool(key: String): Boolean = when (val v = this[key]) {
+        is Boolean -> v
+        is String -> v.equals("true", ignoreCase = true)
+        else -> false
+    }
     private fun Map<String, Any?>.num(key: String): Double? = when (val v = this[key]) {
         is Number -> v.toDouble()
         is String -> v.toDoubleOrNull()

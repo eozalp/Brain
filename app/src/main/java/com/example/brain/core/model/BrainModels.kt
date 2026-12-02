@@ -485,4 +485,45 @@ data class BootstrapPacket(
     val wakeUpPrompt: String
 )
 
+enum class AttachmentKind(val label: String) {
+    PICTURE("Picture"),
+    DIAGRAM("Diagram"),
+    DOCUMENT_FILE("File")
+}
+
+/**
+ * Storage-optimized multimodal attachment (pictures, diagrams, relevant files).
+ * Physical bytes are deduplicated on disk by SHA-256 after WebP / SVG-minify / GZIP optimization.
+ */
+data class KnowledgeAttachment(
+    val id: String,
+    val recordId: String? = null,
+    val projectId: String = "default",
+    val fileName: String,
+    val kind: AttachmentKind = AttachmentKind.DOCUMENT_FILE,
+    val mimeType: String,
+    val originalMimeType: String = mimeType,
+    val sha256: String,
+    val originalBytes: Long,
+    val storedBytes: Long,
+    val compressionCodec: String = "raw",
+    val width: Int? = null,
+    val height: Int? = null,
+    val caption: String = "",
+    val extractedText: String = "",
+    val tags: List<String> = emptyList(),
+    val createdAt: Long = System.currentTimeMillis()
+) {
+    val bytesSaved: Long
+        get() = (originalBytes - storedBytes).coerceAtLeast(0L)
+
+    val savingsPercent: Int
+        get() = if (originalBytes <= 0L) 0 else {
+            (((originalBytes - storedBytes).coerceAtLeast(0L).toDouble() / originalBytes.toDouble()) * 100.0)
+                .toInt()
+                .coerceIn(0, 99)
+        }
+}
+
+
 

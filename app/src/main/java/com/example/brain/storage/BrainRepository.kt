@@ -4,12 +4,14 @@ import androidx.room.withTransaction
 import com.example.brain.core.BrainStore
 import com.example.brain.core.ImportResult
 import com.example.brain.core.auth.TokenCrypto
+import com.example.brain.core.auth.VaultCrypto
 import com.example.brain.core.model.AccessLimits
 import com.example.brain.core.model.AccessProfile
 import com.example.brain.core.model.AccessProtocol
 import com.example.brain.core.model.AgentPersona
 import com.example.brain.core.model.AgentRecord
 import com.example.brain.core.model.ApprovalStatus
+import com.example.brain.core.model.AttachmentKind
 import com.example.brain.core.model.AuditLogEntry
 import com.example.brain.core.model.AuditOutcome
 import com.example.brain.core.model.ConflictRecord
@@ -19,6 +21,7 @@ import com.example.brain.core.model.DuplicateCandidate
 import com.example.brain.core.model.EntityRelationship
 import com.example.brain.core.model.EpistemicStatus
 import com.example.brain.core.model.HybridSearchResult
+import com.example.brain.core.model.KnowledgeAttachment
 import com.example.brain.core.model.KnowledgeRecord
 import com.example.brain.core.model.KnowledgeType
 import com.example.brain.core.model.NetworkMethod
@@ -40,16 +43,22 @@ import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import java.io.File
+import java.util.Base64
 import java.util.UUID
 
 data class BackupPayload(
-    val schemaVersion: Int = 1,
+    val schemaVersion: Int = 3,
     val exportedAt: Long,
     val checksumSha256: String,
     val projects: List<Project>,
     val records: List<KnowledgeRecord>,
     val relationships: List<EntityRelationship>,
-    val versions: List<RecordVersion>
+    val versions: List<RecordVersion>,
+    val personas: List<AgentPersona> = emptyList(),
+    val checkpoints: List<SessionCheckpoint> = emptyList(),
+    val attachments: List<KnowledgeAttachment> = emptyList(),
+    val attachmentBlobs: Map<String, String> = emptyMap()
 )
 
 data class RestoreSummary(
@@ -57,14 +66,19 @@ data class RestoreSummary(
     val projectsRestored: Int,
     val recordsRestored: Int,
     val relationshipsRestored: Int,
-    val message: String
+    val message: String,
+    val personasRestored: Int = 0,
+    val checkpointsRestored: Int = 0,
+    val attachmentsRestored: Int = 0,
+    val wasEncrypted: Boolean = false
 )
 
 class BrainRepository(
     private val db: BrainDatabase,
     private val embeddingProvider: EmbeddingProvider,
     private val intelligence: MemoryIntelligenceEngine,
-    private val retrieval: HybridRetrievalEngine
+    private val retrieval: HybridRetrievalEngine,
+    private val blobStore: AttachmentBlobStore
 ) : BrainStore {
     private val moshi: Moshi = Moshi.Builder()
         .addLast(KotlinJsonAdapterFactory())
@@ -81,6 +95,12 @@ class BrainRepository(
     val pendingApprovals: Flow<List<PendingApproval>> = db.approvalDao().observeAll().map { list -> list.map { it.toDomain() } }
     val personas: Flow<List<AgentPersona>> = db.personaDao().observeAll().map { list -> list.map { it.toDomain() } }
     val checkpoints: Flow<List<SessionCheckpoint>> = db.checkpointDao().observeRecent().map { list -> list.map { it.toDomain() } }
+    val attachments: Flow<List<KnowledgeAttachment>> = db.attachmentDao().observeAll().map { list -> list.map { it.toDomain() } }
+
+    fun observeAttachmentsForRecord(recordId: String): Flow<List<KnowledgeAttachment>> =
+        db.attachmentDao().observeForRecord(recordId).map { list -> list.map { it.toDomain() } }
+
+    fun getAttachmentBlobFile(sha256: String): File = blobStore.getBlobFile(sha256)
 
     fun observeVersions(recordId: String): Flow<List<RecordVersion>> =
         db.knowledgeDao().observeVersions(recordId).map { list -> list.map { it.toDomain() } }
@@ -291,9 +311,16 @@ class BrainRepository(
 
     override suspend fun deleteKnowledgeRecord(id: String): Boolean {
         val existing = db.knowledgeDao().getById(id) ?: return false
+        val attached = db.attachmentDao().getForRecord(existing.id)
         db.withTransaction {
             db.knowledgeDao().deleteRecordById(existing.id)
             db.knowledgeDao().deleteFtsForRecord(existing.id)
+            attached.forEach { db.attachmentDao().deleteById(it.id) }
+        }
+        attached.map { it.sha256 }.distinct().forEach { sha ->
+            if (db.attachmentDao().countBySha256(sha) == 0) {
+                blobStore.deleteBlob(sha)
+            }
         }
         return true
     }
@@ -890,6 +917,7 @@ class BrainRepository(
 
     override suspend fun exportBackupJson(scope: ScopeRestriction?): String {
         val projects = db.projectDao().getAll().map { it.toDomain() }
+            .filter { scope == null || scope.allowedProjects.isEmpty() || it.id in scope.allowedProjects }
         val records = db.knowledgeDao().getAll().map { it.toDomain() }
             .filter { scope == null || scope.permitsRecord(it) }
         val recordIds = records.map { it.id }.toSet()
@@ -897,6 +925,26 @@ class BrainRepository(
             .filter { it.sourceId in recordIds || it.targetId in recordIds || scope == null }
         val versions = db.knowledgeDao().getAllVersions().map { it.toDomain() }
             .filter { it.recordId in recordIds || scope == null }
+        val personas = db.personaDao().getAll().map { it.toDomain() }
+            .filter { scope == null || scope.allowedProjects.isEmpty() || it.projectId in scope.allowedProjects }
+        val checkpoints = db.checkpointDao().getRecent(200).map { it.toDomain() }
+            .filter { scope == null || scope.allowedProjects.isEmpty() || it.projectId in scope.allowedProjects }
+        val attachments = db.attachmentDao().getAll().map { it.toDomain() }
+            .filter { att ->
+                val projectAllowed = scope == null || scope.allowedProjects.isEmpty() || att.projectId in scope.allowedProjects
+                val recordAllowed = att.recordId == null || scope == null || att.recordId in recordIds
+                projectAllowed && recordAllowed
+            }
+
+        // Deduplicated content-addressed blob map: identical blobs are exported once
+        val encoder = Base64.getEncoder()
+        val attachmentBlobs = linkedMapOf<String, String>()
+        attachments.map { it.sha256 }.distinct().forEach { sha ->
+            val raw = blobStore.readRawStoredBytes(sha)
+            if (raw != null) {
+                attachmentBlobs[sha] = encoder.encodeToString(raw)
+            }
+        }
 
         val canonicalBody = moshi.adapter<Map<String, Any>>(
             Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
@@ -904,19 +952,71 @@ class BrainRepository(
             mapOf(
                 "projects" to projects.size,
                 "records" to records.map { "${it.id}:${it.version}:${it.updatedAt}" },
-                "relationships" to rels.map { it.id }
+                "relationships" to rels.map { it.id },
+                "personas" to personas.map { "${it.id}:${it.updatedAt}" },
+                "checkpoints" to checkpoints.map { "${it.id}:${it.createdAt}" },
+                "attachments" to attachments.map { "${it.id}:${it.sha256}:${it.storedBytes}" }
             )
         )
         val checksum = TokenCrypto.sha256Hex(canonicalBody)
         val payload = BackupPayload(
+            schemaVersion = 3,
             exportedAt = System.currentTimeMillis(),
             checksumSha256 = checksum,
             projects = projects,
             records = records,
             relationships = rels,
-            versions = versions
+            versions = versions,
+            personas = personas,
+            checkpoints = checkpoints,
+            attachments = attachments,
+            attachmentBlobs = attachmentBlobs
         )
         return moshi.adapter(BackupPayload::class.java).indent("  ").toJson(payload)
+    }
+
+    suspend fun exportEncryptedVault(passphrase: String, scope: ScopeRestriction? = null): String {
+        val plaintextJson = exportBackupJson(scope)
+        val encrypted = VaultCrypto.encrypt(plaintextJson, passphrase)
+        logAudit(
+            actor = "operator",
+            profileId = null,
+            action = "backup.encrypted_vault_exported",
+            toolName = null,
+            resourceId = null,
+            clientIp = "local",
+            outcome = AuditOutcome.ALLOWED,
+            reason = "Exported AES-256-GCM passphrase-encrypted Brain Vault (${encrypted.length} bytes)",
+            bytesTransferred = encrypted.length
+        )
+        return encrypted
+    }
+
+    suspend fun restoreEncryptedVault(rawEnvelope: String, passphrase: String): RestoreSummary {
+        val decryptedJson = try {
+            VaultCrypto.decrypt(rawEnvelope, passphrase)
+        } catch (se: SecurityException) {
+            logAudit(
+                actor = "operator",
+                profileId = null,
+                action = "backup.encrypted_vault_failed",
+                toolName = null,
+                resourceId = null,
+                clientIp = "local",
+                outcome = AuditOutcome.DENIED,
+                reason = se.message ?: "Encrypted vault decryption failed",
+                bytesTransferred = rawEnvelope.length
+            )
+            return RestoreSummary(
+                valid = false,
+                projectsRestored = 0,
+                recordsRestored = 0,
+                relationshipsRestored = 0,
+                message = se.message ?: "Incorrect passphrase or tampered vault file.",
+                wasEncrypted = true
+            )
+        }
+        return restoreBackupJson(decryptedJson).copy(wasEncrypted = true)
     }
 
     suspend fun restoreBackupJson(json: String): RestoreSummary {
@@ -930,17 +1030,43 @@ class BrainRepository(
             message = "Invalid backup JSON structure."
         )
 
-        val canonicalBody = moshi.adapter<Map<String, Any>>(
+        val mapAdapter = moshi.adapter<Map<String, Any>>(
             Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
-        ).toJson(
+        )
+        val canonicalBodyV3 = mapAdapter.toJson(
+            mapOf(
+                "projects" to payload.projects.size,
+                "records" to payload.records.map { "${it.id}:${it.version}:${it.updatedAt}" },
+                "relationships" to payload.relationships.map { it.id },
+                "personas" to payload.personas.map { "${it.id}:${it.updatedAt}" },
+                "checkpoints" to payload.checkpoints.map { "${it.id}:${it.createdAt}" },
+                "attachments" to payload.attachments.map { "${it.id}:${it.sha256}:${it.storedBytes}" }
+            )
+        )
+        val canonicalBodyV2 = mapAdapter.toJson(
+            mapOf(
+                "projects" to payload.projects.size,
+                "records" to payload.records.map { "${it.id}:${it.version}:${it.updatedAt}" },
+                "relationships" to payload.relationships.map { it.id },
+                "personas" to payload.personas.map { "${it.id}:${it.updatedAt}" },
+                "checkpoints" to payload.checkpoints.map { "${it.id}:${it.createdAt}" }
+            )
+        )
+        val canonicalBodyV1 = mapAdapter.toJson(
             mapOf(
                 "projects" to payload.projects.size,
                 "records" to payload.records.map { "${it.id}:${it.version}:${it.updatedAt}" },
                 "relationships" to payload.relationships.map { it.id }
             )
         )
-        val expectedChecksum = TokenCrypto.sha256Hex(canonicalBody)
-        if (!expectedChecksum.equals(payload.checksumSha256, ignoreCase = true)) {
+        val expectedV3 = TokenCrypto.sha256Hex(canonicalBodyV3)
+        val expectedV2 = TokenCrypto.sha256Hex(canonicalBodyV2)
+        val expectedV1 = TokenCrypto.sha256Hex(canonicalBodyV1)
+        val checksumValid = expectedV3.equals(payload.checksumSha256, ignoreCase = true) ||
+            (payload.schemaVersion <= 2 && expectedV2.equals(payload.checksumSha256, ignoreCase = true)) ||
+            (payload.schemaVersion <= 1 && expectedV1.equals(payload.checksumSha256, ignoreCase = true))
+
+        if (!checksumValid) {
             return RestoreSummary(
                 valid = false,
                 projectsRestored = 0,
@@ -948,6 +1074,19 @@ class BrainRepository(
                 relationshipsRestored = 0,
                 message = "Backup checksum verification failed (corrupted or modified file)."
             )
+        }
+
+        // Verify & restore deduplicated attachment blobs first
+        val decoder = Base64.getDecoder()
+        val verifiedShas = mutableSetOf<String>()
+        for ((sha, b64) in payload.attachmentBlobs) {
+            val bytes = runCatching { decoder.decode(b64) }.getOrNull() ?: continue
+            if (blobStore.writeRawStoredBytes(sha, bytes)) {
+                verifiedShas += sha.lowercase()
+            }
+        }
+        val validAttachments = payload.attachments.filter { att ->
+            att.sha256.lowercase() in verifiedShas || blobStore.readRawStoredBytes(att.sha256) != null
         }
 
         db.withTransaction {
@@ -967,6 +1106,9 @@ class BrainRepository(
             }
             payload.versions.forEach { db.knowledgeDao().insertVersion(it.toEntity()) }
             payload.relationships.forEach { db.knowledgeDao().upsertRelationship(it.toEntity()) }
+            payload.personas.forEach { db.personaDao().upsert(it.toEntity()) }
+            payload.checkpoints.forEach { db.checkpointDao().upsert(it.toEntity()) }
+            validAttachments.forEach { db.attachmentDao().upsert(it.toEntity()) }
         }
 
         logAudit(
@@ -977,7 +1119,7 @@ class BrainRepository(
             resourceId = null,
             clientIp = "local",
             outcome = AuditOutcome.ALLOWED,
-            reason = "Validated SHA-256 backup and restored ${payload.records.size} records, ${payload.relationships.size} links",
+            reason = "Validated SHA-256 backup and restored ${payload.records.size} records, ${validAttachments.size} attachment(s), ${payload.personas.size} character(s), ${payload.checkpoints.size} handoff(s)",
             bytesTransferred = json.length
         )
 
@@ -986,7 +1128,10 @@ class BrainRepository(
             projectsRestored = payload.projects.size,
             recordsRestored = payload.records.size,
             relationshipsRestored = payload.relationships.size,
-            message = "Checksum verified. Restored ${payload.records.size} knowledge records and ${payload.relationships.size} links."
+            personasRestored = payload.personas.size,
+            checkpointsRestored = payload.checkpoints.size,
+            attachmentsRestored = validAttachments.size,
+            message = "Checksum verified. Restored ${payload.records.size} record(s), ${validAttachments.size} attachment(s), ${payload.relationships.size} link(s), ${payload.personas.size} character(s), and ${payload.checkpoints.size} handoff(s)."
         )
     }
 
@@ -1050,5 +1195,87 @@ class BrainRepository(
 
     override suspend fun deleteSessionCheckpoint(id: String): Boolean =
         db.checkpointDao().deleteById(id) > 0
+
+    // --- Storage-Optimized Multimodal Attachments (Pictures, Diagrams, Relevant Files) ---
+
+    override suspend fun getAllAttachments(
+        projectId: String?,
+        recordId: String?
+    ): List<KnowledgeAttachment> {
+        val list = if (!recordId.isNullOrBlank()) {
+            db.attachmentDao().getForRecord(recordId)
+        } else {
+            db.attachmentDao().getAll()
+        }.map { it.toDomain() }
+        return list.filter { projectId.isNullOrBlank() || it.projectId == projectId }
+    }
+
+    override suspend fun getAttachmentById(id: String): KnowledgeAttachment? =
+        db.attachmentDao().getById(id)?.toDomain()
+
+    override suspend fun saveAttachment(
+        rawBytes: ByteArray,
+        fileName: String,
+        originalMimeType: String,
+        kind: AttachmentKind,
+        projectId: String,
+        recordId: String?,
+        caption: String,
+        tags: List<String>
+    ): Pair<KnowledgeAttachment, Boolean> {
+        val cleanName = fileName.trim().ifBlank { "attachment.bin" }
+        val resolvedKind = AttachmentBlobStore.inferKind(cleanName, originalMimeType, kind)
+        val optimized = blobStore.optimizeAndStore(
+            rawBytes = rawBytes,
+            fileName = cleanName,
+            originalMimeType = originalMimeType,
+            kind = resolvedKind
+        )
+        val normalizedTags = tags.map { it.trim().lowercase() }.filter { it.isNotBlank() }.distinct()
+        val attachment = KnowledgeAttachment(
+            id = UUID.randomUUID().toString(),
+            recordId = recordId?.ifBlank { null },
+            projectId = projectId.ifBlank { "default" },
+            fileName = cleanName,
+            kind = resolvedKind,
+            originalMimeType = originalMimeType.ifBlank { optimized.storedMimeType },
+            mimeType = optimized.storedMimeType,
+            compressionCodec = optimized.compressionCodec,
+            originalBytes = optimized.originalBytes,
+            storedBytes = optimized.storedBytes,
+            sha256 = optimized.sha256,
+            width = optimized.width,
+            height = optimized.height,
+            caption = caption.trim(),
+            extractedText = optimized.extractedText,
+            tags = normalizedTags,
+            createdAt = System.currentTimeMillis()
+        )
+        db.attachmentDao().upsert(attachment.toEntity())
+        logAudit(
+            actor = "operator",
+            profileId = null,
+            action = "attachment.saved",
+            toolName = "attach_file",
+            resourceId = attachment.id,
+            clientIp = "local",
+            outcome = AuditOutcome.ALLOWED,
+            reason = "Stored ${attachment.kind.label} '${attachment.fileName}' (${AttachmentBlobStore.formatBytes(attachment.originalBytes)} -> ${AttachmentBlobStore.formatBytes(attachment.storedBytes)}, codec=${attachment.compressionCodec}, dedup=${optimized.deduplicated})",
+            bytesTransferred = attachment.storedBytes.toInt().coerceAtLeast(0)
+        )
+        return attachment to optimized.deduplicated
+    }
+
+    override suspend fun readAttachmentBytes(attachment: KnowledgeAttachment): ByteArray? =
+        blobStore.readDecompressedBytes(attachment.sha256, attachment.compressionCodec)
+
+    override suspend fun deleteAttachment(id: String): Boolean {
+        val existing = db.attachmentDao().getById(id) ?: return false
+        db.attachmentDao().deleteById(id)
+        if (db.attachmentDao().countBySha256(existing.sha256) == 0) {
+            blobStore.deleteBlob(existing.sha256)
+        }
+        return true
+    }
 }
 

@@ -57,8 +57,10 @@ import com.example.brain.core.model.NetworkDiagnosticsInfo
 import com.example.brain.core.model.ServerConfig
 import com.example.brain.core.model.ServerRuntimeState
 import com.example.brain.protocol.McpToolRegistry
+import com.example.brain.ui.PublicEndpointProbeState
 import com.example.brain.ui.components.MonoCodeBlock
 import com.example.brain.ui.components.ObsidianCard
+import com.example.brain.ui.components.PublicAccessWizardCard
 import com.example.brain.ui.components.SectionHeader
 import com.example.brain.ui.components.StatusPill
 import com.example.brain.ui.components.formatTimestamp
@@ -76,10 +78,14 @@ fun ServerManagementScreen(
     config: ServerConfig,
     state: ServerRuntimeState,
     diagnostics: NetworkDiagnosticsInfo,
+    publicEndpointProbe: PublicEndpointProbeState,
     onStartServer: () -> Unit,
     onStopServer: () -> Unit,
     onSaveConfig: (ServerConfig) -> Unit,
     onRefreshDiagnostics: () -> Unit,
+    onPrepareForTunnel: (BindMode) -> Unit,
+    onSaveAndTestPublicUrl: (String) -> Unit,
+    onNotifyCopied: (String) -> Unit,
     onShareMcp: () -> Unit
 ) {
     val context = LocalContext.current
@@ -174,6 +180,20 @@ fun ServerManagementScreen(
                     )
                 }
             }
+        }
+
+        // Easy Public Access Wizard (Cloudflare Tunnel + Tailscale Funnel + Live HTTPS Test)
+        item {
+            PublicAccessWizardCard(
+                config = config,
+                state = state,
+                diagnostics = diagnostics,
+                probeState = publicEndpointProbe,
+                onPrepareForTunnel = onPrepareForTunnel,
+                onSaveAndTestPublicUrl = onSaveAndTestPublicUrl,
+                onShareMcp = onShareMcp,
+                onCopied = onNotifyCopied
+            )
         }
 
         // Network Bind & Protocol Configuration
@@ -359,29 +379,6 @@ fun ServerManagementScreen(
                         color = AmberWarn
                     )
                 }
-            }
-        }
-
-        // Public HTTPS Tunnel / Proxy Guide
-        item {
-            ObsidianCard(containerColor = ObsidianSurface) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Outlined.Public, contentDescription = null, tint = ElectricCyan)
-                    Text("Public Internet (HTTPS Only)", style = MaterialTheme.typography.titleMedium)
-                }
-                Text(
-                    text = "Never expose cleartext HTTP directly to the public internet. Terminate TLS 1.3 via Caddy or Cloudflare Tunnel forwarding to Brain's Tailnet/LAN endpoint.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                MonoCodeBlock(
-                    label = "CADDY REVERSE PROXY SNIPPET",
-                    text = """
-brain.example.com {
-  reverse_proxy ${diagnostics.tailscaleAddress ?: "100.64.x.y"}:${config.port}
-}
-                    """.trimIndent()
-                )
             }
         }
 

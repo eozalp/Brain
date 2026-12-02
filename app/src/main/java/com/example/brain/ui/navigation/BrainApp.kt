@@ -115,7 +115,10 @@ fun BrainApp(viewModel: BrainViewModel) {
     val serverConfig by viewModel.serverConfig.collectAsStateWithLifecycle()
     val serverState by viewModel.serverState.collectAsStateWithLifecycle()
     val diagnostics by viewModel.networkDiagnostics.collectAsStateWithLifecycle()
+    val publicEndpointProbe by viewModel.publicEndpointProbe.collectAsStateWithLifecycle()
     val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
+    val needlePackage by viewModel.needleSearchPackage.collectAsStateWithLifecycle()
+    val tokenSavings by viewModel.tokenSavings.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val oneTimeToken by viewModel.oneTimeTokenResult.collectAsStateWithLifecycle()
     val selfTestResults by viewModel.securitySelfTest.collectAsStateWithLifecycle()
@@ -128,6 +131,9 @@ fun BrainApp(viewModel: BrainViewModel) {
     val pluginProbeStatus by viewModel.pluginProbeStatus.collectAsStateWithLifecycle()
     val personas by viewModel.personas.collectAsStateWithLifecycle()
     val checkpoints by viewModel.checkpoints.collectAsStateWithLifecycle()
+    val liveEvents by viewModel.liveEvents.collectAsStateWithLifecycle()
+    val activeSseStreams by viewModel.activeSseStreams.collectAsStateWithLifecycle()
+    val allAttachments by viewModel.attachments.collectAsStateWithLifecycle()
 
     LaunchedEffect(statusBanner) {
         val msg = statusBanner
@@ -276,17 +282,31 @@ fun BrainApp(viewModel: BrainViewModel) {
                             if (recordId != null) viewModel.observeRecordVersions(recordId) else null
                         }
                         val versions = versionsFlow?.collectAsStateWithLifecycle(initialValue = emptyList())?.value.orEmpty()
+                        val recordAttachmentsFlow = remember(recordId) {
+                            if (recordId != null) viewModel.observeAttachmentsForRecord(recordId) else null
+                        }
+                        val recordAttachments = if (recordAttachmentsFlow != null) {
+                            recordAttachmentsFlow.collectAsStateWithLifecycle(initialValue = emptyList()).value
+                        } else {
+                            remember(allAttachments) { allAttachments.filter { it.recordId == null } }
+                        }
                         DocumentEditorScreen(
                             existingRecord = existing,
                             projects = projects,
                             allRecords = records,
                             versions = versions,
+                            attachments = recordAttachments,
                             onSave = { id, proj, folder, cat, title, content, type, epistemic, source, conf, tags, summary ->
                                 viewModel.saveRecord(id, proj, folder, cat, title, content, type, epistemic, source, conf, tags, summary)
                             },
                             onDelete = { id -> viewModel.deleteRecord(id) },
                             onLinkEntity = { src, dst, rel -> viewModel.linkRecords(src, dst, rel) },
                             onExtractMemories = { id -> viewModel.extractAtomicMemories(id) },
+                            onAttachUri = { uri, kind, projId, recId, caption ->
+                                viewModel.attachUri(uri, kind, projId, recId, caption)
+                            },
+                            onDeleteAttachment = { attId -> viewModel.deleteAttachment(attId) },
+                            getBlobFile = { sha -> viewModel.getAttachmentBlobFile(sha) },
                             onBack = { navController.popBackStack() }
                         )
                     }
@@ -296,7 +316,11 @@ fun BrainApp(viewModel: BrainViewModel) {
                         SearchScreen(
                             projects = projects,
                             results = searchResults,
-                            onSearch = { q, proj, type, sem -> viewModel.runHybridSearch(q, proj, type, sem) },
+                            needlePackage = needlePackage,
+                            tokenSavings = tokenSavings,
+                            onSearch = { q, proj, type, sem, detail, maxTok ->
+                                viewModel.runHybridSearch(q, proj, type, sem, detail, maxTok)
+                            },
                             onOpenRecord = { id -> navController.navigate(BrainRoutes.editorRoute(id)) }
                         )
                     }
@@ -307,10 +331,14 @@ fun BrainApp(viewModel: BrainViewModel) {
                             config = serverConfig,
                             state = serverState,
                             diagnostics = diagnostics,
+                            publicEndpointProbe = publicEndpointProbe,
                             onStartServer = { viewModel.startServer() },
                             onStopServer = { viewModel.stopServer() },
                             onSaveConfig = { viewModel.updateServerConfig(it) },
                             onRefreshDiagnostics = { viewModel.refreshNetworkDiagnostics() },
+                            onPrepareForTunnel = { bindMode -> viewModel.prepareHostForTunnel(bindMode) },
+                            onSaveAndTestPublicUrl = { url -> viewModel.saveAndTestPublicUrl(url) },
+                            onNotifyCopied = { label -> viewModel.notifyCopied(label) },
                             onShareMcp = { navController.navigate(BrainRoutes.SHARE_MCP) }
                         )
                     }
@@ -365,6 +393,11 @@ fun BrainApp(viewModel: BrainViewModel) {
                         AgentActivityScreen(
                             agents = agents,
                             auditLogs = auditLogs,
+                            liveEvents = liveEvents,
+                            activeSseStreams = activeSseStreams,
+                            onRevokeAgentProfile = { profileId ->
+                                viewModel.setProfileStatus(profileId, com.example.brain.core.model.ProfileStatus.REVOKED)
+                            },
                             onBack = { navController.popBackStack() }
                         )
                     }
@@ -382,18 +415,23 @@ fun BrainApp(viewModel: BrainViewModel) {
                         )
                     }
 
-                    // 11. Import, Export & Backup
+                    // 11. Import, Export & Encrypted Vaults
                     composable(BrainRoutes.BACKUP_RESTORE) {
                         BackupRestoreScreen(
                             projects = projects,
                             recordCount = records.size,
                             projectCount = projects.size,
                             relationshipCount = relationships.size,
+                            personaCount = personas.size,
+                            checkpointCount = checkpoints.size,
+                            attachments = allAttachments,
                             lastBackupPreview = lastBackupPreview,
                             lastRestoreSummary = lastRestoreSummary,
                             lastImportResult = lastImportResult,
                             onExportUri = { viewModel.exportBackupToUri(it) },
                             onRestoreUri = { viewModel.restoreBackupFromUri(it) },
+                            onExportEncryptedUri = { uri, pass -> viewModel.exportEncryptedVaultToUri(uri, pass) },
+                            onRestoreEncryptedUri = { uri, pass -> viewModel.restoreEncryptedVaultFromUri(uri, pass) },
                             onGeneratePreview = { viewModel.generateBackupPreview() },
                             onExportMarkdownUri = { uri, projectId -> viewModel.exportMarkdownToUri(uri, projectId) },
                             onImportKnowledgeUri = { uri, targetProject -> viewModel.importKnowledgeFromUri(uri, targetProject) },

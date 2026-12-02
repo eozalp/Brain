@@ -19,4 +19,6 @@
     <string name="cd_qr_code">MCP endpoint QR code without credentials</string>
     <string name="cd_toggle_server">Toggle MCP server</string>
     <string name="cd_refresh">Refresh diagnostics</string>
+    <string name="cd_paste">Paste URL from clipboard</string>
+    <string name="cd_open_external">Open setup console in browser</string>
 </resources>

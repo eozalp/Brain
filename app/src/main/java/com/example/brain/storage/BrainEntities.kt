@@ -10,12 +10,14 @@ import com.example.brain.core.model.AccessProtocol
 import com.example.brain.core.model.AgentPersona
 import com.example.brain.core.model.AgentRecord
 import com.example.brain.core.model.ApprovalStatus
+import com.example.brain.core.model.AttachmentKind
 import com.example.brain.core.model.AuditLogEntry
 import com.example.brain.core.model.AuditOutcome
 import com.example.brain.core.model.ConflictRecord
 import com.example.brain.core.model.ConflictStatus
 import com.example.brain.core.model.EntityRelationship
 import com.example.brain.core.model.EpistemicStatus
+import com.example.brain.core.model.KnowledgeAttachment
 import com.example.brain.core.model.KnowledgeRecord
 import com.example.brain.core.model.KnowledgeType
 import com.example.brain.core.model.NetworkMethod
@@ -246,6 +248,35 @@ data class SessionCheckpointEntity(
     val openThreadsPipe: String,
     val emotionalContext: String,
     val keyRecordIdsCsv: String,
+    val createdAt: Long
+)
+
+@Entity(
+    tableName = "attachments",
+    indices = [
+        Index("recordId"),
+        Index("projectId"),
+        Index("sha256"),
+        Index("createdAt")
+    ]
+)
+data class AttachmentEntity(
+    @PrimaryKey val id: String,
+    val recordId: String?,
+    val projectId: String,
+    val fileName: String,
+    val kind: String,
+    val mimeType: String,
+    val originalMimeType: String,
+    val sha256: String,
+    val originalBytes: Long,
+    val storedBytes: Long,
+    val compressionCodec: String,
+    val width: Int?,
+    val height: Int?,
+    val caption: String,
+    val extractedText: String,
+    val tagsCsv: String,
     val createdAt: Long
 )
 
@@ -578,6 +609,46 @@ fun SessionCheckpoint.toEntity() = SessionCheckpointEntity(
     openThreadsPipe = openThreads.joinToString("\n"),
     emotionalContext = emotionalContext,
     keyRecordIdsCsv = keyRecordIds.joinToString(","),
+    createdAt = createdAt
+)
+
+fun AttachmentEntity.toDomain() = KnowledgeAttachment(
+    id = id,
+    recordId = recordId,
+    projectId = projectId,
+    fileName = fileName,
+    kind = runCatching { AttachmentKind.valueOf(kind) }.getOrDefault(AttachmentKind.DOCUMENT_FILE),
+    mimeType = mimeType,
+    originalMimeType = originalMimeType,
+    sha256 = sha256,
+    originalBytes = originalBytes,
+    storedBytes = storedBytes,
+    compressionCodec = compressionCodec,
+    width = width,
+    height = height,
+    caption = caption,
+    extractedText = extractedText,
+    tags = parseCsv(tagsCsv),
+    createdAt = createdAt
+)
+
+fun KnowledgeAttachment.toEntity() = AttachmentEntity(
+    id = id,
+    recordId = recordId,
+    projectId = projectId,
+    fileName = fileName,
+    kind = kind.name,
+    mimeType = mimeType,
+    originalMimeType = originalMimeType,
+    sha256 = sha256,
+    originalBytes = originalBytes,
+    storedBytes = storedBytes,
+    compressionCodec = compressionCodec,
+    width = width,
+    height = height,
+    caption = caption,
+    extractedText = extractedText,
+    tagsCsv = tags.joinToString(","),
     createdAt = createdAt
 )
 

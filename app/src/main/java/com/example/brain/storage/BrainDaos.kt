@@ -250,4 +250,31 @@ interface SessionCheckpointDao {
     suspend fun deleteById(id: String): Int
 }
 
+@Dao
+interface AttachmentDao {
+    @Query("SELECT * FROM attachments ORDER BY createdAt DESC")
+    fun observeAll(): Flow<List<AttachmentEntity>>
+
+    @Query("SELECT * FROM attachments WHERE recordId = :recordId ORDER BY createdAt DESC")
+    fun observeForRecord(recordId: String): Flow<List<AttachmentEntity>>
+
+    @Query("SELECT * FROM attachments ORDER BY createdAt DESC")
+    suspend fun getAll(): List<AttachmentEntity>
+
+    @Query("SELECT * FROM attachments WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): AttachmentEntity?
+
+    @Query("SELECT * FROM attachments WHERE recordId = :recordId ORDER BY createdAt DESC")
+    suspend fun getForRecord(recordId: String): List<AttachmentEntity>
+
+    @Query("SELECT COUNT(*) FROM attachments WHERE sha256 = :sha256")
+    suspend fun countBySha256(sha256: String): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(attachment: AttachmentEntity)
+
+    @Query("DELETE FROM attachments WHERE id = :id")
+    suspend fun deleteById(id: String): Int
+}
+
 

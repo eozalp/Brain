@@ -1,25 +1,26 @@
 # BRAIN — System Architecture, Database Schema & Security Specification
 
-## 1. Five-Layer Modular Architecture (Portable Character & Cross-LLM Continuity)
+## 1. Five-Layer Modular Architecture (Phase 3 — Real-Time Multi-Agent Sync & Encrypted Vaults)
 
 ```
 +-------------------------------------------------------------------+
 | Layer E: Interface & Host Service                                 |
-| - Android Jetpack Compose M3 Control Center (14 Screens,          |
-|   including Portable Character & Cross-LLM Continuity Center,     |
-|   Interactive Canvas Knowledge Graph & Approval Queue)            |
+| - Android Jetpack Compose M3 Control Center (14 Screens:          |
+|   Portable Character & Continuity, Live Multi-Agent SSE Console   |
+|   with Kill-Switch, Encrypted .brainvault Manager, Canvas Graph,  |
+|   Human-in-the-Loop Destructive Approval Queue)                   |
 | - McpServerService (ForegroundService dataSync)                   |
-| - Future Desktop / CLI / Web Admin Clients                        |
+| - Future Desktop / CLI / Web Admin Clients (via /api/v1/metrics)  |
 +---------------------------------+---------------------------------+
                                   |
 +---------------------------------v---------------------------------+
 | Layer D: Protocol Layer                                           |
-| - McpStreamableHttpServer (HTTP/1.1 dual-protocol host)           |
-| - McpJsonRpcHandler (MCP 2025-03-26: 25 Tools incl. wake_up,      |
-|   save_handoff, get_persona, update_persona; Resources incl.      |
-|   brain://identity/bootstrap; Prompts incl. wake_up_as_companion) |
-| - RestApiHandler (REST API v1: X-API-Key, /bootstrap,             |
-|   /bootstrap.md, /persona, /checkpoints, /guide, /openapi.json,   |
+| - McpStreamableHttpServer (HTTP/1.1 dual-protocol + SSE host)     |
+| - MCP Streamable HTTP 2025-03-26: POST /mcp (25 Tools, Resources, |
+|   Prompts), GET /mcp (Authenticated Scope-Filtered SSE Stream),   |
+|   DELETE /mcp (Authenticated Session Teardown)                    |
+| - RestApiHandler (REST API v1: X-API-Key, /bootstrap, /persona,   |
+|   /checkpoints, /events SSE, /metrics, /guide, /openapi.json,     |
 |   /records/{id}/extract, /approvals/{id}, /import, /export)       |
 | - ContinuityBootstrapBuilder (Scope-filtered Wake-Up Charter)     |
 | - NetworkDiagnostics (LAN, Tailscale 100.64/10, VPN Conflict)     |
@@ -30,8 +31,9 @@
 | - AuthorizationEngine (Deny-by-Default, 26 Permissions, Scopes,   |
 |   Per-Profile Protocol Isolation, Human-in-the-Loop Approvals)    |
 | - TokenCrypto (SecureRandom, Salted SHA-256, Android Keystore)    |
+| - VaultCrypto (PBKDF2WithHmacSHA256 120k + AES-256-GCM .brainvault)|
 | - PluginManager (Declarative External HTTP/MCP Connectors)        |
-| - BrainEventBus (Live Telemetry SharedFlow)                       |
+| - BrainEventBus (Scope-Filtered Live Telemetry SharedFlow)        |
 +--------------------+----------------------------+-----------------+
                      |                            |
 +--------------------v------------------+  +------v-----------------+
@@ -64,11 +66,12 @@
 
 ## 3. Security Guarantees
 
-1. **Deny by Default:** Every MCP tool call, prompt request, resource read, and REST endpoint fails closed unless an active, unexpired, non-revoked profile explicitly grants the protocol, required permission, and resource scope.
-2. **Scope-Isolated Continuity:** `wake_up`, `brain://identity/bootstrap`, `GET /api/v1/bootstrap`, `/api/v1/persona`, and `/api/v1/checkpoints` strictly filter personas, checkpoints, and memories by `allowedProjects` and `ScopeRestriction`—never leaking identities or session handoffs across project boundaries.
-3. **Human-in-the-Loop Destructive Approval Queue:** When `requireApprovalForDestructive` is enabled on a profile with delete permissions, destructive requests are never executed immediately—they are queued in `pending_approvals` for operator approval or rejection inside the Android app, and approval polling (`GET /api/v1/approvals/{id}`) is strictly isolated to `approval.profileId == callerProfile.id`.
-4. **Server-Side Enforcement:** Hiding tools/endpoints from discovery is a UX convenience only; `tools/call`, `prompts/get`, and REST handlers independently validate every permission, scope, write size, IP CIDR, and rate limit.
-5. **No Plaintext Credentials at Rest or in Logs:** Access keys are hashed with a random 16-byte per-token salt using SHA-256 and verified in constant time. Audit logs and QR codes never contain plaintext secrets.
-6. **Hardware-Backed Secret Wrapping:** Master encryption keys for local secret storage are generated in `AndroidKeyStore` (`AES/GCM/NoPadding`, 256-bit).
-7. **No Wildcard CORS:** Authenticated endpoints never emit `Access-Control-Allow-Origin: *`.
-8. **Zero Dynamic Code Loading (Google Play Compliance):** External connectors are strictly declarative HTTP(S) endpoints probed over `OkHttpClient`—never downloaded `.dex`/`.jar`/`.so` binaries.
+1. **Deny by Default:** Every MCP tool call, prompt request, resource read, SSE stream (`GET /mcp`, `GET /api/v1/events`), session teardown (`DELETE /mcp`), and REST endpoint fails closed unless an active, unexpired, non-revoked profile explicitly grants the protocol, required permission, and resource scope.
+2. **Scope-Isolated Continuity & Live SSE:** `wake_up`, `brain://identity/bootstrap`, `GET /api/v1/bootstrap`, `/api/v1/persona`, `/api/v1/checkpoints`, `/api/v1/metrics`, and real-time SSE broadcasts strictly filter personas, checkpoints, memories, and live mutation events by `allowedProjects` and `ScopeRestriction`—never leaking identities, handoffs, or workspace events across project boundaries.
+3. **End-to-End Encrypted Portable Vaults (`.brainvault`):** Full vault exports (Projects + Knowledge + Versions + Graph + Characters + Cross-LLM Checkpoints) are encrypted using PBKDF2WithHmacSHA256 (120,000 iterations, random 16-byte salt) and AES-256-GCM (random 12-byte IV, 128-bit authentication tag, AAD header binding) with SHA-256 inner payload verification—rejecting wrong passphrases and any byte-level tampering.
+4. **Human-in-the-Loop Destructive Approval Queue:** When `requireApprovalForDestructive` is enabled on a profile with delete permissions, destructive requests are never executed immediately—they are queued in `pending_approvals` for operator approval or rejection inside the Android app, and approval polling (`GET /api/v1/approvals/{id}`) is strictly isolated to `approval.profileId == callerProfile.id`.
+5. **Server-Side Enforcement:** Hiding tools/endpoints from discovery is a UX convenience only; `tools/call`, `prompts/get`, SSE streams, and REST handlers independently validate every permission, scope, write size, IP CIDR, and rate limit.
+6. **No Plaintext Credentials at Rest or in Logs:** Access keys are hashed with a random 16-byte per-token salt using SHA-256 and verified in constant time. Audit logs, vault snapshots, and QR codes never contain plaintext secrets.
+7. **Hardware-Backed Secret Wrapping:** Master encryption keys for local secret storage are generated in `AndroidKeyStore` (`AES/GCM/NoPadding`, 256-bit).
+8. **No Wildcard CORS:** Authenticated endpoints never emit `Access-Control-Allow-Origin: *`.
+9. **Zero Dynamic Code Loading (Google Play Compliance):** External connectors are strictly declarative HTTP(S) endpoints probed over `OkHttpClient`—never downloaded `.dex`/`.jar`/`.so` binaries.

@@ -57,7 +57,16 @@ class AuthorizationEngine(
             "wake_up" to setOf(Permission.RETRIEVE_CONTEXT),
             "get_persona" to setOf(Permission.READ_MEMORIES),
             "update_persona" to setOf(Permission.EDIT_MEMORIES),
-            "save_handoff" to setOf(Permission.WRITE_MEMORIES)
+            "save_handoff" to setOf(Permission.WRITE_MEMORIES),
+            // Token-Saving Atomic Retrieval tools ("Needle-in-Haystack")
+            "needle_search" to setOf(Permission.SEARCH_KNOWLEDGE),
+            "get_record_slice" to setOf(Permission.RETRIEVE_CONTEXT),
+            "batch_get_records" to setOf(Permission.RETRIEVE_CONTEXT),
+            // Storage-Optimized Multimodal Attachment tools (Pictures, Diagrams, Files)
+            "list_attachments" to setOf(Permission.READ_DOCUMENTS),
+            "get_attachment" to setOf(Permission.READ_DOCUMENTS),
+            "attach_file" to setOf(Permission.CREATE_DOCUMENTS),
+            "delete_attachment" to setOf(Permission.DELETE_DOCUMENTS)
         )
 
         val WRITE_TOOLS: Set<String> = setOf(
@@ -65,10 +74,11 @@ class AuthorizationEngine(
             "create_document", "update_document", "link_entities",
             "register_agent", "record_observation", "record_decision",
             "consolidate_memory", "extract_memories",
-            "update_persona", "save_handoff"
+            "update_persona", "save_handoff",
+            "attach_file", "delete_attachment"
         )
 
-        val DESTRUCTIVE_TOOLS: Set<String> = setOf("delete_memory")
+        val DESTRUCTIVE_TOOLS: Set<String> = setOf("delete_memory", "delete_attachment")
 
         // Agents are strictly prohibited from escalating privileges or minting/editing tokens via MCP.
         val FORBIDDEN_AGENT_TOOLS: Set<String> = setOf(

@@ -1,7 +1,9 @@
 package com.example.brain.protocol
 
+import com.example.brain.core.auth.AuthDecision
 import com.example.brain.core.event.BrainEvent
 import com.example.brain.core.event.BrainEventBus
+import com.example.brain.core.model.AccessProfile
 import com.example.brain.core.model.ServerRuntimeState
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
@@ -10,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -18,18 +21,20 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Lightweight embedded dual-protocol host serving:
- * - MCP Streamable HTTP (2025-03-26) at /mcp
- * - REST API v1 with X-API-Key / Bearer authentication at /api/v1 endpoints
+ * - MCP Streamable HTTP (2025-03-26) at /mcp (POST JSON-RPC, GET authenticated SSE stream, DELETE session)
+ * - REST API v1 with X-API-Key / Bearer authentication at /api/v1 endpoints (including GET /api/v1/events SSE)
  * - Public non-sensitive first-contact discovery hint at /
  *
  * Zero external daemon/Docker dependency, strict body size ceiling, zero wildcard CORS.
@@ -41,13 +46,16 @@ class McpStreamableHttpServer(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
-    private val mapAdapter = moshi.adapter<Map<String, Any>>(
+    private val mapAdapter = moshi.adapter<Map<String, Any?>>(
         Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
     )
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private val activeConnections = AtomicInteger(0)
+    private val activeSseStreams = AtomicInteger(0)
     private val handledRequests = AtomicLong(0)
+    private val activeMcpSessions = ConcurrentHashMap<String, String>() // sessionId -> profileId
+    private val openSseSockets = ConcurrentHashMap.newKeySet<Socket>()
 
     @Volatile
     var mcpEnabled: Boolean = true
@@ -60,13 +68,16 @@ class McpStreamableHttpServer(
 
     companion object {
         private const val MAX_HEADER_BYTES = 16 * 1024
-        private const val MAX_BODY_BYTES = 1024 * 1024 // 1 MB hard ceiling
+        private const val MAX_BODY_BYTES = 6 * 1024 * 1024 // 6 MB hard ceiling (per-profile maxWriteBytes still enforced)
+        private const val SSE_HEARTBEAT_MS = 15_000L
     }
 
     fun configureProtocols(mcp: Boolean, rest: Boolean) {
         mcpEnabled = mcp
         restApiEnabled = rest
     }
+
+    fun currentSseStreamCount(): Int = activeSseStreams.get()
 
     @Synchronized
     fun start(bindHost: String = "0.0.0.0", port: Int = 8765): Int {
@@ -114,6 +125,9 @@ class McpStreamableHttpServer(
     fun stop() {
         acceptJob?.cancel()
         acceptJob = null
+        openSseSockets.forEach { runCatching { it.close() } }
+        openSseSockets.clear()
+        activeMcpSessions.clear()
         runCatching { serverSocket?.close() }
         serverSocket = null
         _state.update {
@@ -171,7 +185,7 @@ class McpStreamableHttpServer(
                         output = output,
                         status = 200,
                         reason = "OK",
-                        body = """{"status":"ok","service":"brain","mcp_enabled":$mcpEnabled,"rest_api_enabled":${restApiEnabled && restApiHandler != null},"protocol":"${McpToolRegistry.MCP_PROTOCOL_VERSION}"}"""
+                        body = """{"status":"ok","service":"brain","mcp_enabled":$mcpEnabled,"rest_api_enabled":${restApiEnabled && restApiHandler != null},"sse_streams":${activeSseStreams.get()},"protocol":"${McpToolRegistry.MCP_PROTOCOL_VERSION}"}"""
                     )
                 }
 
@@ -185,7 +199,10 @@ class McpStreamableHttpServer(
                         bearerToken = bearerToken,
                         clientIp = clientIp
                     )
-                    val sessionId = request.headers["mcp-session-id"] ?: UUID.randomUUID().toString()
+                    val sessionId = request.headers["mcp-session-id"]?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+                    if (result.httpStatus in 200..299) {
+                        activeMcpSessions.putIfAbsent(sessionId, clientIp)
+                    }
                     val extraHeaders = mapOf(
                         "MCP-Protocol-Version" to McpToolRegistry.MCP_PROTOCOL_VERSION,
                         "Mcp-Session-Id" to sessionId
@@ -203,22 +220,85 @@ class McpStreamableHttpServer(
                     }
                 }
 
+                // MCP Streamable HTTP 2025-03-26: Authenticated real-time SSE stream
                 request.method == "GET" && path == "/mcp" -> {
-                    if (bearerToken.isNullOrBlank()) {
+                    val auth = jsonRpcHandler.authenticateMcpTransport(bearerToken, clientIp, "mcp.sse.connect")
+                    if (auth is AuthDecision.Denied) {
                         writeHttpResponse(
-                            output,
-                            401,
-                            "Unauthorized",
-                            """{"error":"Missing Bearer authentication token"}"""
+                            output = output,
+                            status = auth.httpStatus,
+                            reason = httpReason(auth.httpStatus),
+                            body = mapAdapter.toJson(mapOf("error" to auth.reason))
                         )
-                    } else {
-                        writeHttpResponse(
-                            output,
-                            405,
-                            "Method Not Allowed",
-                            """{"error":"Use POST /mcp with JSON-RPC 2.0 Streamable HTTP"}"""
-                        )
+                        return
                     }
+                    val profile = (auth as AuthDecision.Allowed).profile
+                    val sessionId = request.headers["mcp-session-id"]?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+                    activeMcpSessions[sessionId] = profile.id
+                    streamSseEvents(
+                        client = client,
+                        output = output,
+                        profile = profile,
+                        protocol = "MCP",
+                        extraHeaders = mapOf(
+                            "MCP-Protocol-Version" to McpToolRegistry.MCP_PROTOCOL_VERSION,
+                            "Mcp-Session-Id" to sessionId
+                        ),
+                        sessionId = sessionId
+                    )
+                }
+
+                // MCP Streamable HTTP 2025-03-26: Authenticated session termination
+                request.method == "DELETE" && path == "/mcp" -> {
+                    val auth = jsonRpcHandler.authenticateMcpTransport(bearerToken, clientIp, "mcp.session.delete")
+                    if (auth is AuthDecision.Denied) {
+                        writeHttpResponse(
+                            output = output,
+                            status = auth.httpStatus,
+                            reason = httpReason(auth.httpStatus),
+                            body = mapAdapter.toJson(mapOf("error" to auth.reason))
+                        )
+                        return
+                    }
+                    val sessionId = request.headers["mcp-session-id"].orEmpty()
+                    if (sessionId.isNotBlank()) {
+                        activeMcpSessions.remove(sessionId)
+                    }
+                    writeHttpResponse(
+                        output = output,
+                        status = 200,
+                        reason = "OK",
+                        body = mapAdapter.toJson(mapOf("terminated" to true, "session_id" to sessionId)),
+                        extraHeaders = mapOf("MCP-Protocol-Version" to McpToolRegistry.MCP_PROTOCOL_VERSION)
+                    )
+                }
+
+                // REST API v1: Authenticated real-time SSE stream
+                request.method == "GET" && path == "/api/v1/events" -> {
+                    if (!restApiEnabled || restApiHandler == null) {
+                        writeHttpResponse(output, 404, "Not Found", """{"error":"REST API is disabled on this host"}""")
+                        return
+                    }
+                    val auth = restApiHandler.authenticateRestStream(apiKey, clientIp)
+                    if (auth is AuthDecision.Denied) {
+                        writeHttpResponse(
+                            output = output,
+                            status = auth.httpStatus,
+                            reason = httpReason(auth.httpStatus),
+                            body = mapAdapter.toJson(mapOf("error" to auth.reason)),
+                            extraHeaders = mapOf("X-Brain-Guide" to "/api/v1/guide")
+                        )
+                        return
+                    }
+                    val profile = (auth as AuthDecision.Allowed).profile
+                    streamSseEvents(
+                        client = client,
+                        output = output,
+                        profile = profile,
+                        protocol = "REST",
+                        extraHeaders = mapOf("X-Brain-Guide" to "/api/v1/guide"),
+                        sessionId = UUID.randomUUID().toString()
+                    )
                 }
 
                 path == "/api/v1" || path.startsWith("/api/v1/") -> {
@@ -239,7 +319,8 @@ class McpStreamableHttpServer(
                         reason = httpReason(result.httpStatus),
                         body = result.body,
                         contentType = result.contentType,
-                        extraHeaders = mapOf("X-Brain-Guide" to "/api/v1/guide")
+                        extraHeaders = mapOf("X-Brain-Guide" to "/api/v1/guide"),
+                        rawBodyBytes = result.rawBytes
                     )
                 }
 
@@ -274,6 +355,97 @@ class McpStreamableHttpServer(
             runCatching { client.close() }
             val remaining = activeConnections.decrementAndGet().coerceAtLeast(0)
             _state.update { it.copy(activeSessions = remaining) }
+        }
+    }
+
+    /**
+     * Streams authenticated, scope-filtered Server-Sent Events (SSE) to an MCP or REST subscriber.
+     * Strictly enforces allowedProjects scope so cross-project mutations are never leaked.
+     */
+    private suspend fun streamSseEvents(
+        client: Socket,
+        output: OutputStream,
+        profile: AccessProfile,
+        protocol: String,
+        extraHeaders: Map<String, String>,
+        sessionId: String
+    ) {
+        client.soTimeout = 0
+        openSseSockets.add(client)
+        val count = activeSseStreams.incrementAndGet()
+        eventBus.emit(BrainEvent.SseClientChanged(protocol, profile.agentName, connected = true, activeStreams = count))
+
+        val writeLock = Any()
+        var heartbeatJob: Job? = null
+        try {
+            val headerSb = StringBuilder()
+            headerSb.append("HTTP/1.1 200 OK\r\n")
+            headerSb.append("Content-Type: text/event-stream; charset=utf-8\r\n")
+            headerSb.append("Cache-Control: no-cache, no-store\r\n")
+            headerSb.append("X-Content-Type-Options: nosniff\r\n")
+            headerSb.append("Connection: keep-alive\r\n")
+            for ((k, v) in extraHeaders) {
+                headerSb.append(k).append(": ").append(v).append("\r\n")
+            }
+            headerSb.append("\r\n")
+            synchronized(writeLock) {
+                output.write(headerSb.toString().toByteArray(Charsets.UTF_8))
+                val readyData = mapAdapter.toJson(
+                    mapOf(
+                        "status" to "connected",
+                        "protocol" to protocol,
+                        "session_id" to sessionId,
+                        "agent" to profile.agentName,
+                        "scope" to profile.scope.summary()
+                    )
+                )
+                output.write("event: ready\ndata: $readyData\n\n".toByteArray(Charsets.UTF_8))
+                output.flush()
+            }
+
+            heartbeatJob = scope.launch {
+                while (isActive && !client.isClosed) {
+                    delay(SSE_HEARTBEAT_MS)
+                    try {
+                        synchronized(writeLock) {
+                            output.write(": keep-alive\n\n".toByteArray(Charsets.UTF_8))
+                            output.flush()
+                        }
+                    } catch (_: Exception) {
+                        runCatching { client.close() }
+                        break
+                    }
+                }
+            }
+
+            eventBus.events.collect { event ->
+                if (client.isClosed) throw SocketException("SSE client closed")
+                if (!event.isVisibleToScope(profile.scope.allowedProjects)) return@collect
+                val frame = if (protocol == "MCP") {
+                    val notification = mapAdapter.toJson(
+                        mapOf(
+                            "jsonrpc" to "2.0",
+                            "method" to "notifications/brain/event",
+                            "params" to event.toPublicPayloadMap()
+                        )
+                    )
+                    "event: message\ndata: $notification\n\n"
+                } else {
+                    val payload = mapAdapter.toJson(event.toPublicPayloadMap())
+                    "event: brain_event\ndata: $payload\n\n"
+                }
+                synchronized(writeLock) {
+                    output.write(frame.toByteArray(Charsets.UTF_8))
+                    output.flush()
+                }
+            }
+        } catch (_: Exception) {
+            // Normal client disconnect or server shutdown
+        } finally {
+            heartbeatJob?.cancel()
+            openSseSockets.remove(client)
+            val remaining = activeSseStreams.decrementAndGet().coerceAtLeast(0)
+            eventBus.emit(BrainEvent.SseClientChanged(protocol, profile.agentName, connected = false, activeStreams = remaining))
         }
     }
 
@@ -339,14 +511,15 @@ class McpStreamableHttpServer(
     }
 
     private fun writeHttpResponse(
-        output: java.io.OutputStream,
+        output: OutputStream,
         status: Int,
         reason: String,
         body: String,
         contentType: String = "application/json; charset=utf-8",
-        extraHeaders: Map<String, String> = emptyMap()
+        extraHeaders: Map<String, String> = emptyMap(),
+        rawBodyBytes: ByteArray? = null
     ) {
-        val bodyBytes = body.toByteArray(Charsets.UTF_8)
+        val bodyBytes = rawBodyBytes ?: body.toByteArray(Charsets.UTF_8)
         val sb = StringBuilder()
         sb.append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n")
         sb.append("Content-Type: ").append(contentType).append("\r\n")
@@ -379,4 +552,3 @@ class McpStreamableHttpServer(
         else -> "Internal Server Error"
     }
 }
-

@@ -52,11 +52,15 @@ object McpToolRegistry {
         ),
         ToolDefinition(
             name = "search_memory",
-            description = "Hybrid FTS4 + semantic + graph search across atomic memories within caller scope.",
+            description = "Hybrid FTS4 + semantic + graph search across atomic memories within caller scope. Pass detail='index'|'snippet' and max_tokens to save context tokens.",
             properties = mapOf(
                 "query" to mapOf("type" to "string", "description" to "Search query"),
                 "project_id" to mapOf("type" to "string", "description" to "Optional project filter"),
-                "limit" to mapOf("type" to "integer", "description" to "Maximum results")
+                "limit" to mapOf("type" to "integer", "description" to "Maximum results"),
+                "detail" to mapOf("type" to "string", "description" to "Progressive disclosure: index | snippet | outline | full"),
+                "max_tokens" to mapOf("type" to "integer", "description" to "Hard token budget ceiling for packed results"),
+                "min_score" to mapOf("type" to "number", "description" to "Minimum relevance score (0.0-1.0)"),
+                "compact" to mapOf("type" to "boolean", "description" to "Ultra-compact wire keys to minimize JSON token overhead")
             ),
             required = listOf("query")
         ),
@@ -100,11 +104,15 @@ object McpToolRegistry {
         ),
         ToolDefinition(
             name = "search_documents",
-            description = "Search Markdown documents using hybrid lexical, semantic, and graph ranking.",
+            description = "Search Markdown documents using hybrid lexical, semantic, and graph ranking. Pass detail='index'|'snippet'|'outline' and max_tokens to avoid dumping whole documents.",
             properties = mapOf(
                 "query" to mapOf("type" to "string"),
                 "project_id" to mapOf("type" to "string"),
-                "limit" to mapOf("type" to "integer")
+                "limit" to mapOf("type" to "integer"),
+                "detail" to mapOf("type" to "string", "description" to "Progressive disclosure: index | snippet | outline | full"),
+                "max_tokens" to mapOf("type" to "integer", "description" to "Hard token budget ceiling"),
+                "min_score" to mapOf("type" to "number", "description" to "Minimum relevance score (0.0-1.0)"),
+                "compact" to mapOf("type" to "boolean", "description" to "Compact JSON keys")
             ),
             required = listOf("query")
         ),
@@ -181,11 +189,15 @@ object McpToolRegistry {
         ),
         ToolDefinition(
             name = "retrieve_agent_context",
-            description = "Retrieve ranked, scope-filtered context tailored for an active agent task.",
+            description = "Retrieve ranked, token-budgeted, scope-filtered context tailored for an active agent task. Defaults to atomic needle snippets when detail/max_tokens is provided.",
             properties = mapOf(
                 "query" to mapOf("type" to "string"),
                 "project_id" to mapOf("type" to "string"),
-                "limit" to mapOf("type" to "integer")
+                "limit" to mapOf("type" to "integer"),
+                "detail" to mapOf("type" to "string", "description" to "index | snippet | outline | full"),
+                "max_tokens" to mapOf("type" to "integer", "description" to "Hard token budget ceiling (e.g. 600)"),
+                "format" to mapOf("type" to "string", "description" to "json | compact_md (ultra-dense Markdown)"),
+                "compact" to mapOf("type" to "boolean")
             ),
             required = listOf("query")
         ),
@@ -274,6 +286,100 @@ object McpToolRegistry {
                 "project_id" to mapOf("type" to "string")
             ),
             required = listOf("name")
+        ),
+
+        // Token-Saving Atomic Retrieval ("Needle-in-Haystack" Progressive Disclosure)
+        ToolDefinition(
+            name = "needle_search",
+            description = "TOKEN-SAVER (PREFERRED SEARCH): Find the exact needle in the haystack without burning context tokens. Defaults to detail='snippet' (only highest-scoring atomic excerpts with heading + line numbers) under a strict max_tokens budget (default 800). Use detail='index' (~20 tok/hit) to scan dozens of records first.",
+            properties = mapOf(
+                "query" to mapOf("type" to "string", "description" to "Targeted search query"),
+                "detail" to mapOf("type" to "string", "description" to "index (~20 tok/hit) | snippet (default, atomic needle excerpts) | outline (heading TOC) | full"),
+                "max_tokens" to mapOf("type" to "integer", "description" to "Hard token budget ceiling (default 800)"),
+                "limit" to mapOf("type" to "integer", "description" to "Max candidate hits to evaluate (default 15)"),
+                "project_id" to mapOf("type" to "string", "description" to "Optional project filter"),
+                "folder" to mapOf("type" to "string", "description" to "Optional folder prefix filter"),
+                "type" to mapOf("type" to "string", "description" to "Optional type: MEMORY | DOCUMENT | DECISION | OBSERVATION | ENTITY"),
+                "tags" to mapOf("type" to "array", "items" to mapOf("type" to "string"), "description" to "Optional tag filter"),
+                "epistemic_status" to mapOf("type" to "string", "description" to "Optional filter: VERIFIED_FACT | HYPOTHESIS | OPINION | INSTRUCTION"),
+                "min_confidence" to mapOf("type" to "number", "description" to "Minimum confidence score 0.0-1.0"),
+                "min_score" to mapOf("type" to "number", "description" to "Minimum relevance score 0.0-1.0"),
+                "max_snippets_per_record" to mapOf("type" to "integer", "description" to "Max atomic excerpts per hit (1-5, default 2)"),
+                "compact" to mapOf("type" to "boolean", "description" to "Use ultra-compact wire keys to save JSON syntax tokens"),
+                "format" to mapOf("type" to "string", "description" to "json (default) | compact_md (ultra-dense Markdown bullets)")
+            ),
+            required = listOf("query")
+        ),
+        ToolDefinition(
+            name = "get_record_slice",
+            description = "TOKEN-SAVER DRILL-DOWN: Read ONLY a record's heading outline, one specific Markdown section (by heading or section_index), or a specific line range (line_start..line_end) instead of loading the entire document.",
+            properties = mapOf(
+                "id" to mapOf("type" to "string", "description" to "Target record ID"),
+                "mode" to mapOf("type" to "string", "description" to "outline (default) | section | lines | full"),
+                "heading" to mapOf("type" to "string", "description" to "Markdown heading name (when mode='section')"),
+                "section_index" to mapOf("type" to "integer", "description" to "0-based section index from outline (when mode='section')"),
+                "line_start" to mapOf("type" to "integer", "description" to "1-based start line (when mode='lines')"),
+                "line_end" to mapOf("type" to "integer", "description" to "1-based end line (when mode='lines')"),
+                "max_tokens" to mapOf("type" to "integer", "description" to "Optional hard token ceiling")
+            ),
+            required = listOf("id")
+        ),
+        ToolDefinition(
+            name = "batch_get_records",
+            description = "TOKEN-SAVER BATCH FETCH: Retrieve multiple specific record IDs in ONE round-trip (eliminating repeated prompt history replay) with optional detail='index'|'snippet'|'outline'|'full' and max_tokens budget.",
+            properties = mapOf(
+                "ids" to mapOf("type" to "array", "items" to mapOf("type" to "string"), "description" to "List of record IDs to fetch in one call"),
+                "detail" to mapOf("type" to "string", "description" to "index | snippet | outline | full (default: snippet if query set, else full)"),
+                "query" to mapOf("type" to "string", "description" to "Optional query to extract only matching atomic needles from each record"),
+                "max_tokens" to mapOf("type" to "integer", "description" to "Hard token budget ceiling across the whole batch"),
+                "compact" to mapOf("type" to "boolean", "description" to "Use compact JSON keys")
+            ),
+            required = listOf("ids")
+        ),
+
+        // Storage-Optimized Multimodal Attachments (Pictures, Diagrams, Relevant Files)
+        ToolDefinition(
+            name = "list_attachments",
+            description = "List storage-optimized pictures, diagrams (SVG/Mermaid/Draw.io/PNG/WebP), and relevant files accessible within caller scope (metadata + storage savings + captions only, zero binary token bloat).",
+            properties = mapOf(
+                "project_id" to mapOf("type" to "string", "description" to "Optional project filter"),
+                "record_id" to mapOf("type" to "string", "description" to "Optional parent knowledge record ID filter"),
+                "kind" to mapOf("type" to "string", "description" to "Optional filter: PICTURE | DIAGRAM | DOCUMENT_FILE"),
+                "limit" to mapOf("type" to "integer", "description" to "Max items to return (default 20)")
+            )
+        ),
+        ToolDefinition(
+            name = "get_attachment",
+            description = "Inspect a stored picture, diagram, or file. Defaults to TOKEN-SAVING metadata + caption + extracted diagram/text labels (include_data=false). Pass include_data=true only when you explicitly need the base64 payload.",
+            properties = mapOf(
+                "id" to mapOf("type" to "string", "description" to "Attachment ID"),
+                "include_data" to mapOf("type" to "boolean", "description" to "If true, include base64-encoded optimized payload (default false to save tokens)")
+            ),
+            required = listOf("id")
+        ),
+        ToolDefinition(
+            name = "attach_file",
+            description = "Store and automatically optimize/deduplicate a picture, diagram (SVG/Mermaid/Draw.io/image), or relevant file (JSON/YAML/CSV/code/PDF). Provide either content_base64 or content_text.",
+            properties = mapOf(
+                "file_name" to mapOf("type" to "string", "description" to "File name with extension (e.g. architecture.svg, flow.mmd, screenshot.png, schema.json)"),
+                "mime_type" to mapOf("type" to "string", "description" to "Original MIME type (e.g. image/png, image/svg+xml, text/plain, application/json)"),
+                "kind" to mapOf("type" to "string", "description" to "PICTURE | DIAGRAM | DOCUMENT_FILE (auto-inferred if omitted)"),
+                "project_id" to mapOf("type" to "string", "description" to "Target project ID"),
+                "record_id" to mapOf("type" to "string", "description" to "Optional parent knowledge record ID"),
+                "caption" to mapOf("type" to "string", "description" to "Short human/agent description for low-token discovery"),
+                "tags" to mapOf("type" to "array", "items" to mapOf("type" to "string")),
+                "content_base64" to mapOf("type" to "string", "description" to "Base64-encoded file bytes"),
+                "content_text" to mapOf("type" to "string", "description" to "Plain UTF-8 text content for SVG/Mermaid/JSON/Markdown/code files")
+            ),
+            required = listOf("file_name")
+        ),
+        ToolDefinition(
+            name = "delete_attachment",
+            description = "Delete an attachment and garbage-collect its deduplicated blob if unreferenced (requires DELETE_DOCUMENTS and destructive approval policy).",
+            properties = mapOf(
+                "id" to mapOf("type" to "string", "description" to "Attachment ID to delete")
+            ),
+            required = listOf("id")
         )
     )
 

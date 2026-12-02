@@ -1,5 +1,6 @@
 package com.example.brain.ui.screens
 
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -45,13 +46,17 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.brain.core.model.AttachmentKind
 import com.example.brain.core.model.EpistemicStatus
+import com.example.brain.core.model.KnowledgeAttachment
 import com.example.brain.core.model.KnowledgeRecord
 import com.example.brain.core.model.KnowledgeType
 import com.example.brain.core.model.Project
 import com.example.brain.core.model.RecordVersion
+import com.example.brain.ui.components.AttachmentsSectionCard
 import com.example.brain.ui.components.ObsidianCard
 import com.example.brain.ui.components.formatTimestamp
+import java.io.File
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.ObsidianCanvas
@@ -64,6 +69,7 @@ fun DocumentEditorScreen(
     projects: List<Project>,
     allRecords: List<KnowledgeRecord>,
     versions: List<RecordVersion>,
+    attachments: List<KnowledgeAttachment>,
     onSave: (
         existingId: String?,
         projectId: String,
@@ -81,6 +87,9 @@ fun DocumentEditorScreen(
     onDelete: (String) -> Unit,
     onLinkEntity: (sourceId: String, targetId: String, relationType: String) -> Unit,
     onExtractMemories: (recordId: String) -> Unit,
+    onAttachUri: (uri: Uri, kind: AttachmentKind, projectId: String, recordId: String?, caption: String) -> Unit,
+    onDeleteAttachment: (String) -> Unit,
+    getBlobFile: (String) -> File,
     onBack: () -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -225,6 +234,17 @@ fun DocumentEditorScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("editor_content_input")
+                )
+            }
+
+            item {
+                AttachmentsSectionCard(
+                    attachments = attachments,
+                    projectId = projectId,
+                    recordId = existingRecord?.id,
+                    onAttachUri = onAttachUri,
+                    onDeleteAttachment = onDeleteAttachment,
+                    getBlobFile = getBlobFile
                 )
             }
 

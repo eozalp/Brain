@@ -19,10 +19,12 @@ import com.example.brain.intelligence.MemoryIntelligenceEngine
 import com.example.brain.protocol.McpJsonRpcHandler
 import com.example.brain.protocol.McpStreamableHttpServer
 import com.example.brain.protocol.RestApiHandler
+import com.example.brain.storage.AttachmentBlobStore
 import com.example.brain.storage.BrainDatabase
 import com.example.brain.storage.BrainRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import java.io.File
 
 private val Context.brainSettingsDataStore by preferencesDataStore(name = "brain_server_settings")
 
@@ -72,7 +74,8 @@ class BrainContainer(val appContext: Context) {
     val intelligence = MemoryIntelligenceEngine(embeddingProvider)
     val retrieval = HybridRetrievalEngine(embeddingProvider)
     val database = BrainDatabase.getInstance(appContext)
-    val repository = BrainRepository(database, embeddingProvider, intelligence, retrieval)
+    val attachmentBlobStore = AttachmentBlobStore(File(appContext.filesDir, "brain_blobs"))
+    val repository = BrainRepository(database, embeddingProvider, intelligence, retrieval, attachmentBlobStore)
     val jsonRpcHandler = McpJsonRpcHandler(repository, authEngine, eventBus)
     val restApiHandler = RestApiHandler(repository, authEngine, eventBus)
     val mcpServer = McpStreamableHttpServer(jsonRpcHandler, eventBus, restApiHandler)
