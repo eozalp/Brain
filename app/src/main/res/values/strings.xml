@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">Brain</string>
+    <string name="app_subtitle">AI Knowledge Infrastructure</string>
+    <string name="nav_dashboard">Dashboard</string>
+    <string name="nav_knowledge">Knowledge</string>
+    <string name="nav_search">Search</string>
+    <string name="nav_server">Server</string>
+    <string name="nav_access">Access</string>
+    <string name="nav_more">Console</string>
+    <string name="notif_channel_mcp_name">Brain MCP Host</string>
+    <string name="notif_channel_mcp_desc">Persistent notification while the local MCP knowledge server is active.</string>
+    <string name="notif_server_running">MCP Server Active</string>
+    <string name="notif_action_stop">Stop Server</string>
+    <string name="cd_brand_logo">Brain knowledge infrastructure logo</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_add_record">Create knowledge record</string>
+    <string name="cd_share_mcp">Share MCP access</string>
+    <string name="cd_copy">Copy to clipboard</string>
+    <string name="cd_qr_code">MCP endpoint QR code without credentials</string>
+    <string name="cd_toggle_server">Toggle MCP server</string>
+    <string name="cd_refresh">Refresh diagnostics</string>
+</resources>

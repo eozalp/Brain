@@ -1,0 +1,6 @@
+{
+  "name": "Brain",
+  "description": "Self-hosted AI knowledge infrastructure and granular MCP server host for Android.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
