@@ -10,13 +10,18 @@ import com.example.brain.core.model.AccessProtocol
 import com.example.brain.core.model.AgentPersona
 import com.example.brain.core.model.AttachmentKind
 import com.example.brain.core.model.AuditOutcome
+import com.example.brain.core.model.ConflictStatus
 import com.example.brain.core.model.EpistemicStatus
 import com.example.brain.core.model.KnowledgeAttachment
 import com.example.brain.core.model.KnowledgeRecord
 import com.example.brain.core.model.KnowledgeType
 import com.example.brain.core.model.Permission
+import com.example.brain.core.model.PermissionPreset
 import com.example.brain.core.model.SessionCheckpoint
 import com.example.brain.intelligence.DetailLevel
+import com.example.brain.intelligence.HybridRetrievalEngine
+import com.example.brain.intelligence.LinkedRecordHint
+import com.example.brain.intelligence.MemorySalienceTracker
 import com.example.brain.intelligence.TokenEfficientRetrievalEngine
 import com.example.brain.intelligence.TokenSavingsTracker
 import com.example.brain.protocol.ContinuityBootstrapBuilder.toMap
@@ -26,11 +31,14 @@ import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class McpDispatchResult(
     val httpStatus: Int,
     val jsonResponse: String,
-    val isNotificationAck: Boolean = false
+    val isNotificationAck: Boolean = false,
+    val isInitialize: Boolean = false,
+    val authenticatedProfileId: String? = null
 )
 
 /**
@@ -45,6 +53,36 @@ class McpJsonRpcHandler(
     private val moshi: Moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
     private val mapType = Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
     private val mapAdapter = moshi.adapter<Map<String, Any?>>(mapType)
+
+    /** P2-3: Tracks recently written/updated record IDs per profile to auto-attach on save_handoff. */
+    private val sessionTouchedRecords = ConcurrentHashMap<String, ArrayDeque<String>>()
+
+    private fun trackTouchedRecord(profileId: String, recordId: String) {
+        val deque = sessionTouchedRecords.computeIfAbsent(profileId) { ArrayDeque() }
+        synchronized(deque) {
+            deque.remove(recordId)
+            deque.addFirst(recordId)
+            while (deque.size > 12) deque.removeLast()
+        }
+    }
+
+    private fun recentTouchedRecords(profileId: String): List<String> {
+        val deque = sessionTouchedRecords[profileId] ?: return emptyList()
+        return synchronized(deque) { deque.toList() }
+    }
+
+    /** Lightweight peek used by McpStreamableHttpServer to allow `initialize` before session exists. */
+    fun isInitializeRequest(rawBody: String): Boolean {
+        val map = runCatching { mapAdapter.fromJson(rawBody) }.getOrNull() ?: return false
+        return (map["method"] as? String) == "initialize"
+    }
+
+    /** P1-2: Preserve integer JSON-RPC `id` values instead of Moshi's default Double (e.g. `1`, not `1.0`). */
+    private fun normalizeJsonRpcId(rawId: Any?): Any? = when (rawId) {
+        is Double -> if (rawId.isFinite() && rawId % 1.0 == 0.0 && rawId >= Long.MIN_VALUE && rawId <= Long.MAX_VALUE) rawId.toLong() else rawId
+        is Float -> if (rawId.isFinite() && rawId % 1.0f == 0.0f) rawId.toLong() else rawId
+        else -> rawId
+    }
 
     /**
      * Authenticates MCP Streamable HTTP auxiliary transport methods (GET /mcp SSE stream
@@ -128,11 +166,11 @@ class McpJsonRpcHandler(
 
         val profile = (auth as AuthDecision.Allowed).profile
         val requestMap = runCatching { mapAdapter.fromJson(rawBody) }.getOrNull()
-            ?: return McpDispatchResult(400, errorJson(null, -32700, "Parse error: invalid JSON-RPC payload"))
+            ?: return McpDispatchResult(400, errorJson(null, -32700, "Parse error: invalid JSON-RPC payload"), authenticatedProfileId = profile.id)
 
-        val id = requestMap["id"]
+        val id = normalizeJsonRpcId(requestMap["id"])
         val method = requestMap["method"] as? String
-            ?: return McpDispatchResult(400, errorJson(id, -32600, "Invalid Request: missing method"))
+            ?: return McpDispatchResult(400, errorJson(id, -32600, "Invalid Request: missing method"), authenticatedProfileId = profile.id)
         @Suppress("UNCHECKED_CAST")
         val params = requestMap["params"] as? Map<String, Any?> ?: emptyMap()
 
@@ -165,74 +203,83 @@ class McpJsonRpcHandler(
                     ),
                     "instructions" to instructions
                 )
-                McpDispatchResult(200, successJson(id, result))
+                McpDispatchResult(200, successJson(id, result), isInitialize = true, authenticatedProfileId = profile.id)
             }
 
             "notifications/initialized" -> {
-                McpDispatchResult(202, "", isNotificationAck = true)
+                McpDispatchResult(202, "", isNotificationAck = true, authenticatedProfileId = profile.id)
             }
 
             "ping" -> {
-                McpDispatchResult(200, successJson(id, mapOf("status" to "ok")))
+                McpDispatchResult(200, successJson(id, mapOf("status" to "ok")), authenticatedProfileId = profile.id)
             }
 
             "tools/list" -> {
                 repository.recordProfileUsage(profile.id, "tools/list", isWrite = false)
+                val requestedProfile = (params["profile"] as? String)?.lowercase()
+                val includeFull = requestedProfile == "full" ||
+                    requestedProfile == "admin" ||
+                    (requestedProfile == null && profile.preset == PermissionPreset.FULL_ACCESS)
                 McpDispatchResult(
                     200,
-                    successJson(id, mapOf("tools" to McpToolRegistry.toolsVisibleFor(profile)))
+                    successJson(id, mapOf("tools" to McpToolRegistry.toolsVisibleFor(profile, includeFullCatalog = includeFull))),
+                    authenticatedProfileId = profile.id
                 )
             }
 
             "resources/list" -> {
-                val permitted = authEngine.filterPermittedRecords(profile, repository.getAllRecords())
+                // P0-5: Expose ONLY fixed system resources (O(1) size); individual records use resources/templates/list
                 val systemResources = listOf(
                     mapOf(
                         "uri" to "brain://identity/bootstrap",
                         "name" to "Zero-Amnesia Identity & Continuity Bootstrap",
                         "mimeType" to "text/markdown",
-                        "description" to "Instant Wake-Up Charter containing active AI character/persona, latest cross-LLM session handoff, and core memories."
+                        "description" to "O(1) Wake-Up Charter: active persona, latest handoff, and memory index."
                     ),
                     mapOf(
                         "uri" to "brain://identity/persona",
                         "name" to "Active Portable AI Character (Persona)",
                         "mimeType" to "application/json",
-                        "description" to "Active character traits, communication style, core values, and user relationship."
+                        "description" to "Active character traits, communication style, and user relationship."
                     ),
                     mapOf(
                         "uri" to "brain://continuity/latest",
                         "name" to "Latest Cross-LLM Session Checkpoints",
                         "mimeType" to "application/json",
-                        "description" to "Recent session handoffs across LLMs (summary, active goals, open threads)."
+                        "description" to "Recent session handoffs across LLMs."
                     ),
                     mapOf(
                         "uri" to "brain://navigation/guide",
                         "name" to "First-Contact Agent Navigation Guide",
                         "mimeType" to "application/json",
-                        "description" to "Caller-scoped orientation map: accessible projects, effective permissions, workflow, and tool guide."
+                        "description" to "Caller-scoped orientation map and permissions."
                     )
                 )
-                val resources = systemResources + permitted.map { rec ->
+                McpDispatchResult(200, successJson(id, mapOf("resources" to systemResources)), authenticatedProfileId = profile.id)
+            }
+
+            "resources/templates/list" -> {
+                val templates = listOf(
                     mapOf(
-                        "uri" to "brain://${rec.projectId}/${rec.id}",
-                        "name" to rec.title,
-                        "mimeType" to "text/markdown",
-                        "description" to "${rec.type.label} (${rec.epistemicStatus.label})"
+                        "uriTemplate" to "brain://{project_id}/{record_id}",
+                        "name" to "Scoped Knowledge Record",
+                        "description" to "Read a permitted knowledge record as Markdown by project_id and record_id",
+                        "mimeType" to "text/markdown"
                     )
-                }
-                McpDispatchResult(200, successJson(id, mapOf("resources" to resources)))
+                )
+                McpDispatchResult(200, successJson(id, mapOf("resourceTemplates" to templates)), authenticatedProfileId = profile.id)
             }
 
             "resources/read" -> {
                 val uri = params["uri"] as? String
-                    ?: return McpDispatchResult(400, errorJson(id, -32602, "Missing resource uri"))
+                    ?: return McpDispatchResult(400, errorJson(id, -32602, "Missing resource uri"), authenticatedProfileId = profile.id)
                 when {
                     uri == "brain://identity/bootstrap" -> {
                         val packet = ContinuityBootstrapBuilder.buildScopedBootstrap(profile, repository, authEngine)
                         val contents = listOf(
                             mapOf("uri" to uri, "mimeType" to "text/markdown", "text" to packet.wakeUpPrompt)
                         )
-                        McpDispatchResult(200, successJson(id, mapOf("contents" to contents)))
+                        McpDispatchResult(200, successJson(id, mapOf("contents" to contents)), authenticatedProfileId = profile.id)
                     }
                     uri == "brain://identity/persona" -> {
                         val packet = ContinuityBootstrapBuilder.buildScopedBootstrap(profile, repository, authEngine)
@@ -243,7 +290,7 @@ class McpJsonRpcHandler(
                                 "text" to mapAdapter.toJson(mapOf("persona" to packet.activePersona?.toMap()))
                             )
                         )
-                        McpDispatchResult(200, successJson(id, mapOf("contents" to contents)))
+                        McpDispatchResult(200, successJson(id, mapOf("contents" to contents)), authenticatedProfileId = profile.id)
                     }
                     uri == "brain://continuity/latest" -> {
                         val packet = ContinuityBootstrapBuilder.buildScopedBootstrap(profile, repository, authEngine)
@@ -254,7 +301,7 @@ class McpJsonRpcHandler(
                                 "text" to mapAdapter.toJson(mapOf("checkpoints" to packet.latestCheckpoints.map { it.toMap() }))
                             )
                         )
-                        McpDispatchResult(200, successJson(id, mapOf("contents" to contents)))
+                        McpDispatchResult(200, successJson(id, mapOf("contents" to contents)), authenticatedProfileId = profile.id)
                     }
                     uri == "brain://navigation/guide" -> {
                         val guideMap = AgentNavigationGuide.buildRestNavigationMap(profile, repository, authEngine)
@@ -265,15 +312,26 @@ class McpJsonRpcHandler(
                                 "text" to mapAdapter.toJson(guideMap)
                             )
                         )
-                        McpDispatchResult(200, successJson(id, mapOf("contents" to contents)))
+                        McpDispatchResult(200, successJson(id, mapOf("contents" to contents)), authenticatedProfileId = profile.id)
                     }
                     uri.startsWith("brain://") -> {
-                        val recordId = uri.substringAfterLast("/")
-                        val rec = repository.getRecordById(recordId)
-                            ?: return McpDispatchResult(404, errorJson(id, -32004, "Resource not found"))
-                        if (authEngine.authorizeRecordAccess(profile, rec) is AuthDecision.Denied) {
-                            return McpDispatchResult(403, errorJson(id, -32003, "Resource outside allowed scope"))
+                        // P0-5 Security Fix: strictly parse and authorize BOTH uri project_id AND actual record project_id
+                        val stripped = uri.removePrefix("brain://")
+                        val slashIdx = stripped.indexOf('/')
+                        if (slashIdx <= 0 || slashIdx == stripped.lastIndex) {
+                            return McpDispatchResult(400, errorJson(id, -32602, "Invalid resource URI; expected brain://{project_id}/{record_id}"), authenticatedProfileId = profile.id)
                         }
+                        val uriProjectId = stripped.substring(0, slashIdx)
+                        val recordId = stripped.substring(slashIdx + 1)
+                        if (profile.scope.allowedProjects.isNotEmpty() && uriProjectId !in profile.scope.allowedProjects) {
+                            return McpDispatchResult(403, errorJson(id, -32003, "Project '$uriProjectId' is outside allowed scope"), authenticatedProfileId = profile.id)
+                        }
+                        val rec = repository.getRecordById(recordId)
+                            ?: return McpDispatchResult(404, errorJson(id, -32004, "Resource not found"), authenticatedProfileId = profile.id)
+                        if (rec.projectId != uriProjectId || authEngine.authorizeRecordAccess(profile, rec) is AuthDecision.Denied) {
+                            return McpDispatchResult(403, errorJson(id, -32003, "Resource outside allowed scope"), authenticatedProfileId = profile.id)
+                        }
+                        MemorySalienceTracker.recordRecall(rec.id)
                         val contents = listOf(
                             mapOf(
                                 "uri" to uri,
@@ -281,24 +339,25 @@ class McpJsonRpcHandler(
                                 "text" to repository.exportRecordAsMarkdown(rec)
                             )
                         )
-                        McpDispatchResult(200, successJson(id, mapOf("contents" to contents)))
+                        McpDispatchResult(200, successJson(id, mapOf("contents" to contents)), authenticatedProfileId = profile.id)
                     }
-                    else -> McpDispatchResult(404, errorJson(id, -32004, "Unknown resource URI"))
+                    else -> McpDispatchResult(404, errorJson(id, -32004, "Unknown resource URI"), authenticatedProfileId = profile.id)
                 }
             }
 
             "prompts/list" -> {
                 repository.recordProfileUsage(profile.id, "prompts/list", isWrite = false)
-                McpDispatchResult(200, successJson(id, mapOf("prompts" to McpToolRegistry.promptsListMaps())))
+                McpDispatchResult(200, successJson(id, mapOf("prompts" to McpToolRegistry.promptsListMaps())), authenticatedProfileId = profile.id)
             }
 
-            "prompts/get" -> handlePromptGet(id, profile, params)
+            "prompts/get" -> handlePromptGet(id, profile, params).copy(authenticatedProfileId = profile.id)
 
-            "tools/call" -> handleToolCall(id, profile, params, clientIp, rawBody.length)
+            "tools/call" -> handleToolCall(id, profile, params, clientIp, rawBody.length).copy(authenticatedProfileId = profile.id)
 
             else -> McpDispatchResult(
                 404,
-                errorJson(id, -32601, "Method not found: $method")
+                errorJson(id, -32601, "Method not found: $method"),
+                authenticatedProfileId = profile.id
             )
         }
     }
@@ -548,6 +607,24 @@ class McpJsonRpcHandler(
             )
             eventBus.emit(BrainEvent.ToolInvoked(profile.agentName, toolName, allowed = false))
             McpDispatchResult(403, errorJson(id, -32003, se.message ?: "Access denied"))
+        } catch (iae: IllegalArgumentException) {
+            // P1-2: Return MCP-compliant tool error (HTTP 200 + isError=true), NOT HTTP 500
+            repository.logAudit(
+                actor = profile.agentName,
+                profileId = profile.id,
+                action = "mcp.tools.call",
+                toolName = toolName,
+                resourceId = args.str("id"),
+                clientIp = clientIp,
+                outcome = AuditOutcome.DENIED,
+                reason = iae.message ?: "Invalid tool arguments",
+                bytesTransferred = rawBytes
+            )
+            val errResult = mapOf(
+                "content" to listOf(mapOf("type" to "text", "text" to mapAdapter.toJson(mapOf("error" to (iae.message ?: "Invalid tool arguments"))))),
+                "isError" to true
+            )
+            McpDispatchResult(200, successJson(id, errResult))
         } catch (ex: Exception) {
             repository.logAudit(
                 actor = profile.agentName,
@@ -573,20 +650,56 @@ class McpJsonRpcHandler(
 
         return when (toolName) {
             "remember" -> {
+                val resolvedType = when (args.str("type")?.lowercase()) {
+                    "document", "doc" -> KnowledgeType.DOCUMENT
+                    "observation", "obs" -> KnowledgeType.OBSERVATION
+                    "decision", "adr" -> KnowledgeType.DECISION
+                    else -> KnowledgeType.MEMORY
+                }
+                val defaultFolder = when (resolvedType) {
+                    KnowledgeType.DOCUMENT -> "/docs"
+                    KnowledgeType.OBSERVATION -> "/observations"
+                    KnowledgeType.DECISION -> "/decisions"
+                    else -> "/memories"
+                }
+                val defaultCategory = resolvedType.name.lowercase()
+                val defaultEpistemic = when (resolvedType) {
+                    KnowledgeType.OBSERVATION -> EpistemicStatus.HYPOTHESIS
+                    else -> EpistemicStatus.VERIFIED_FACT
+                }
+                val supersedesId = args.str("supersedes_id")
+                if (supersedesId != null) {
+                    val oldRec = repository.getRecordById(supersedesId)
+                        ?: throw IllegalArgumentException("Superseded record '$supersedesId' not found")
+                    if (authEngine.authorizeRecordAccess(profile, oldRec) is AuthDecision.Denied) {
+                        throw SecurityException("Superseded record '$supersedesId' is outside allowed scope")
+                    }
+                }
                 val (saved, conflicts) = repository.saveKnowledgeRecord(
                     projectId = args.str("project_id") ?: defaultProject,
-                    folder = args.str("folder") ?: "/memories",
-                    category = args.str("category") ?: "memory",
-                    title = args.str("title") ?: "Untitled Memory",
+                    folder = args.str("folder") ?: defaultFolder,
+                    category = args.str("category") ?: defaultCategory,
+                    title = args.str("title") ?: "Untitled ${resolvedType.label}",
                     content = args.str("content") ?: "",
-                    type = KnowledgeType.MEMORY,
-                    epistemicStatus = parseEpistemic(args.str("epistemic_status")),
+                    type = resolvedType,
+                    epistemicStatus = args.str("epistemic_status")?.let { parseEpistemic(it) } ?: defaultEpistemic,
                     source = args.str("source") ?: "mcp:${profile.agentName}",
                     originatingAgent = profile.agentName,
-                    confidence = args.num("confidence")?.toFloat() ?: 0.85f,
+                    confidence = args.num("confidence")?.toFloat() ?: if (resolvedType == KnowledgeType.DECISION) 0.95f else 0.85f,
                     tags = args.strList("tags"),
-                    changeSummary = "Stored via MCP remember"
+                    changeSummary = "Stored via MCP remember (${resolvedType.name.lowercase()})"
                 )
+                trackTouchedRecord(profile.id, saved.id)
+                if (supersedesId != null && supersedesId != saved.id) {
+                    repository.linkEntities(
+                        sourceId = saved.id,
+                        targetId = supersedesId,
+                        relationType = "supersedes",
+                        weight = 1.0f,
+                        metadata = "Superseded via MCP remember",
+                        createdBy = profile.agentName
+                    )
+                }
                 eventBus.emit(
                     BrainEvent.KnowledgeMutated(
                         actor = profile.agentName,
@@ -596,11 +709,13 @@ class McpJsonRpcHandler(
                         operation = "remember"
                     )
                 )
-                mapOf(
-                    "record_id" to saved.id,
-                    "version" to saved.version,
-                    "conflicts_detected" to conflicts.size
-                )
+                buildMap {
+                    put("record_id", saved.id)
+                    put("type", saved.type.name)
+                    put("version", saved.version)
+                    put("conflicts_detected", conflicts.size)
+                    if (supersedesId != null) put("superseded_id", supersedesId)
+                }
             }
 
             "recall" -> {
@@ -611,6 +726,7 @@ class McpJsonRpcHandler(
                     if (authEngine.authorizeRecordAccess(profile, rec) is AuthDecision.Denied) {
                         throw SecurityException("Memory '$recordId' is outside allowed scope")
                     }
+                    MemorySalienceTracker.recordRecall(rec.id)
                     mapOf("record" to rec.toSummaryMap())
                 } else {
                     val limit = (args.num("limit")?.toInt() ?: 10).coerceAtMost(profile.limits.maxRetrievalItems)
@@ -620,6 +736,7 @@ class McpJsonRpcHandler(
                             (projectFilter.isNullOrBlank() || it.projectId == projectFilter)
                     }
                     val permitted = authEngine.filterPermittedRecords(profile, all).take(limit)
+                    permitted.forEach { MemorySalienceTracker.recordRecall(it.id) }
                     mapOf("count" to permitted.size, "memories" to permitted.map { it.toSummaryMap() })
                 }
             }
@@ -704,6 +821,7 @@ class McpJsonRpcHandler(
                     tags = args.strList("tags"),
                     changeSummary = "Created via MCP create_document"
                 )
+                trackTouchedRecord(profile.id, saved.id)
                 eventBus.emit(
                     BrainEvent.KnowledgeMutated(
                         actor = profile.agentName,
@@ -843,6 +961,7 @@ class McpJsonRpcHandler(
                     tags = args.strList("tags") + "observation",
                     changeSummary = "Recorded agent observation"
                 )
+                trackTouchedRecord(profile.id, saved.id)
                 mapOf("record_id" to saved.id, "conflicts_detected" to conflicts.size)
             }
 
@@ -861,6 +980,7 @@ class McpJsonRpcHandler(
                     tags = args.strList("tags") + "decision",
                     changeSummary = "Recorded agent decision"
                 )
+                trackTouchedRecord(profile.id, saved.id)
                 mapOf("record_id" to saved.id, "conflicts_detected" to conflicts.size)
             }
 
@@ -941,21 +1061,130 @@ class McpJsonRpcHandler(
             }
 
             "detect_conflicts" -> {
-                val conflicts = repository.scanAllConflicts()
+                val newly = repository.scanAllConflicts()
+                val recById = authEngine.filterByScope(profile, repository.getAllRecords()).associateBy { it.id }
+                val scopedOpen = repository.getOpenConflicts().filter {
+                    it.primaryRecordId in recById && it.conflictingRecordId in recById
+                }
+                val scopedNewly = newly.count {
+                    it.primaryRecordId in recById && it.conflictingRecordId in recById
+                }
                 mapOf(
-                    "open_conflicts" to repository.getOpenConflicts().size,
-                    "newly_detected" to conflicts.size
+                    "open_conflicts" to scopedOpen.size,
+                    "newly_detected" to scopedNewly,
+                    "conflicts" to scopedOpen.take(20).map { c ->
+                        mapOf(
+                            "conflict_id" to c.id,
+                            "record_a_id" to c.primaryRecordId,
+                            "record_a_title" to (recById[c.primaryRecordId]?.title ?: ""),
+                            "record_b_id" to c.conflictingRecordId,
+                            "record_b_title" to (recById[c.conflictingRecordId]?.title ?: ""),
+                            "summary" to c.reason
+                        )
+                    }
                 )
+            }
+
+            "resolve_conflict" -> {
+                val conflictId = args.str("conflict_id") ?: throw IllegalArgumentException("Missing conflict_id")
+                val conflict = repository.getOpenConflicts().firstOrNull { it.id == conflictId }
+                    ?: throw IllegalArgumentException("Open conflict '$conflictId' not found")
+                val recA = repository.getRecordById(conflict.primaryRecordId)
+                val recB = repository.getRecordById(conflict.conflictingRecordId)
+                if (recA != null && authEngine.authorizeRecordAccess(profile, recA) is AuthDecision.Denied) {
+                    throw SecurityException("Conflict record '${recA.id}' is outside allowed scope")
+                }
+                if (recB != null && authEngine.authorizeRecordAccess(profile, recB) is AuthDecision.Denied) {
+                    throw SecurityException("Conflict record '${recB.id}' is outside allowed scope")
+                }
+
+                val winningId = args.str("winning_record_id")
+                val mergedContent = args.str("merged_content")
+                val reason = args.str("reason") ?: "Resolved via MCP resolve_conflict"
+                val resolutionRaw = args.str("resolution")?.lowercase()
+
+                var winner: KnowledgeRecord? = null
+                var loser: KnowledgeRecord? = null
+                if (winningId != null) {
+                    if (winningId != conflict.primaryRecordId && winningId != conflict.conflictingRecordId) {
+                        throw IllegalArgumentException("winning_record_id must match either record_a_id or record_b_id")
+                    }
+                    winner = if (winningId == conflict.primaryRecordId) recA else recB
+                    loser = if (winningId == conflict.primaryRecordId) recB else recA
+                } else {
+                    winner = recA
+                    loser = recB
+                }
+
+                var updatedVersion: Int? = null
+                if (mergedContent != null && winner != null) {
+                    val (updated, _) = repository.saveKnowledgeRecord(
+                        existingId = winner.id,
+                        projectId = winner.projectId,
+                        folder = winner.folder,
+                        category = winner.category,
+                        title = winner.title,
+                        content = mergedContent,
+                        type = winner.type,
+                        epistemicStatus = winner.epistemicStatus,
+                        source = winner.source,
+                        originatingAgent = profile.agentName,
+                        confidence = winner.confidence,
+                        tags = winner.tags,
+                        changeSummary = "Conflict resolved ($conflictId): $reason"
+                    )
+                    updatedVersion = updated.version
+                    trackTouchedRecord(profile.id, updated.id)
+                }
+
+                val status = when (resolutionRaw) {
+                    "keep_both" -> ConflictStatus.RESOLVED_KEEP_BOTH
+                    "dismiss", "dismissed" -> ConflictStatus.DISMISSED
+                    else -> ConflictStatus.RESOLVED_KEEP_PRIMARY
+                }
+
+                if (status == ConflictStatus.RESOLVED_KEEP_PRIMARY && winner != null && loser != null && winner.id != loser.id) {
+                    repository.linkEntities(
+                        sourceId = winner.id,
+                        targetId = loser.id,
+                        relationType = "supersedes",
+                        weight = 1.0f,
+                        metadata = "Conflict resolution: $reason",
+                        createdBy = profile.agentName
+                    )
+                }
+
+                // Resolve the target conflict plus any duplicate open conflict re-detected for the same pair during merge
+                val pairIds = setOf(conflict.primaryRecordId, conflict.conflictingRecordId)
+                repository.resolveConflict(conflictId, status)
+                repository.getOpenConflicts()
+                    .filter { setOf(it.primaryRecordId, it.conflictingRecordId) == pairIds }
+                    .forEach { repository.resolveConflict(it.id, status) }
+                buildMap {
+                    put("conflict_id", conflictId)
+                    put("status", status.name)
+                    if (winner != null) put("winning_record_id", winner.id)
+                    if (status == ConflictStatus.RESOLVED_KEEP_PRIMARY && loser != null) put("superseded_record_id", loser.id)
+                    if (updatedVersion != null) put("updated_version", updatedVersion)
+                }
             }
 
             "export_knowledge" -> {
                 val projectFilter = args.str("project_id")
-                val permitted = authEngine.filterPermittedRecords(profile, repository.getAllRecords())
+                val limit = (args.num("limit")?.toInt() ?: 20).coerceIn(1, 50)
+                val cursor = (args.num("cursor")?.toInt() ?: 0).coerceAtLeast(0)
+                val permitted = authEngine.filterByScope(profile, repository.getAllRecords())
                     .filter { projectFilter.isNullOrBlank() || it.projectId == projectFilter }
-                mapOf(
-                    "count" to permitted.size,
-                    "markdown_documents" to permitted.map { repository.exportRecordAsMarkdown(it) }
-                )
+                val page = permitted.drop(cursor).take(limit)
+                val nextCursor = if (cursor + page.size < permitted.size) cursor + page.size else null
+                buildMap {
+                    put("count", page.size)
+                    put("total", permitted.size)
+                    put("cursor", cursor)
+                    if (nextCursor != null) put("next_cursor", nextCursor)
+                    put("has_more", nextCursor != null)
+                    put("markdown_documents", page.map { repository.exportRecordAsMarkdown(it) })
+                }
             }
 
             "backup" -> {
@@ -966,16 +1195,23 @@ class McpJsonRpcHandler(
             "wake_up" -> {
                 val projectId = args.str("project_id")
                 val topic = args.str("topic")
-                val limit = (args.num("limit")?.toInt() ?: 12).coerceAtMost(profile.limits.maxRetrievalItems)
+                val limit = (args.num("limit")?.toInt() ?: 8).coerceAtMost(profile.limits.maxRetrievalItems)
+                val maxTokens = (args.num("max_tokens")?.toInt() ?: ContinuityBootstrapBuilder.DEFAULT_WAKE_UP_MAX_TOKENS)
+                    .coerceIn(200, 2000)
                 val packet = ContinuityBootstrapBuilder.buildScopedBootstrap(
                     profile = profile,
                     store = repository,
                     authEngine = authEngine,
                     projectId = projectId,
                     topic = topic,
-                    memoryLimit = limit
+                    memoryLimit = limit,
+                    maxTokens = maxTokens
                 )
-                ContinuityBootstrapBuilder.toRestMap(packet)
+                val permittedIds = authEngine.filterByScope(profile, repository.getAllRecords()).map { it.id }.toSet()
+                val scopedConflicts = repository.getOpenConflicts().filter {
+                    it.primaryRecordId in permittedIds && it.conflictingRecordId in permittedIds
+                }
+                ContinuityBootstrapBuilder.toRestMap(packet, scopedConflicts, maxTokens)
             }
 
             "get_persona" -> {
@@ -1024,6 +1260,9 @@ class McpJsonRpcHandler(
             "save_handoff" -> {
                 val targetProj = args.str("project_id") ?: defaultProject
                 val activePersona = repository.getActivePersona(targetProj)
+                val explicitKeyIds = args.strList("key_record_ids")
+                val autoTouched = recentTouchedRecords(profile.id)
+                val mergedKeyIds = (explicitKeyIds + autoTouched).distinct().take(12)
                 val checkpoint = repository.saveSessionCheckpoint(
                     SessionCheckpoint(
                         id = UUID.randomUUID().toString(),
@@ -1035,7 +1274,7 @@ class McpJsonRpcHandler(
                         activeGoals = args.strList("active_goals"),
                         openThreads = args.strList("open_threads"),
                         emotionalContext = args.str("emotional_context").orEmpty(),
-                        keyRecordIds = args.strList("key_record_ids"),
+                        keyRecordIds = mergedKeyIds,
                         createdAt = System.currentTimeMillis()
                     )
                 )
@@ -1050,22 +1289,29 @@ class McpJsonRpcHandler(
                 mapOf(
                     "checkpoint_id" to checkpoint.id,
                     "status" to "saved",
+                    "key_record_ids" to checkpoint.keyRecordIds,
                     "checkpoint" to checkpoint.toMap(),
-                    "message" to "Handoff preserved. The next LLM connecting to BRAIN will seamlessly resume from this checkpoint."
+                    "message" to "Handoff preserved for the next LLM."
                 )
             }
 
             "needle_search" -> {
                 val query = args.str("query").orEmpty()
+                // P0-4: Empty/whitespace query fast-path — zero DB/embedding work, zero token burn
+                if (query.isBlank()) {
+                    return mapOf("results" to emptyList<Any>())
+                }
                 val detail = DetailLevel.parse(args.str("detail"), DetailLevel.SNIPPET)
-                val maxTokens = args.num("max_tokens")?.toInt() ?: 800
-                val limit = (args.num("limit")?.toInt() ?: 15).coerceAtMost(profile.limits.maxRetrievalItems)
+                val maxTokens = (args.num("max_tokens")?.toInt() ?: 600).coerceAtLeast(20)
+                val limit = (args.num("limit")?.toInt() ?: 10).coerceAtMost(profile.limits.maxRetrievalItems)
                 val type = args.str("type")?.let { runCatching { KnowledgeType.valueOf(it.uppercase()) }.getOrNull() }
                 val epistemic = args.str("epistemic_status")?.let { runCatching { EpistemicStatus.valueOf(it.uppercase()) }.getOrNull() }
                 val minConfidence = args.num("min_confidence")?.toFloat()
-                val minScore = args.num("min_score")?.toFloat() ?: 0f
+                val minScore = args.num("min_score")?.toFloat() ?: HybridRetrievalEngine.DEFAULT_MIN_SCORE
                 val maxSnippets = (args.num("max_snippets_per_record")?.toInt() ?: 2).coerceIn(1, 5)
                 val compact = args.bool("compact")
+                val includeLinks = args.bool("include_links")
+                val includeStats = args.bool("include_stats")
                 val format = args.str("format")?.lowercase() ?: "json"
                 val semantic = Permission.SEMANTIC_SEARCH in profile.permissions
 
@@ -1078,6 +1324,27 @@ class McpJsonRpcHandler(
                     limit = (limit * 2).coerceAtMost(profile.limits.maxRetrievalItems.coerceAtLeast(limit))
                 ).filter { canReadRecordType(profile, it.record.type) }.take(limit)
 
+                val linkedHints = if (includeLinks && rawResults.isNotEmpty()) {
+                    val permittedById = authEngine.filterByScope(profile, repository.getAllRecords()).associateBy { it.id }
+                    rawResults.associate { hit ->
+                        val hints = repository.getRelationships(hit.record.id).mapNotNull { rel ->
+                            val neighborId = if (rel.sourceId == hit.record.id) rel.targetId else rel.sourceId
+                            val neighbor = permittedById[neighborId] ?: return@mapNotNull null
+                            LinkedRecordHint(neighbor.id, neighbor.title, rel.relationType)
+                        }.distinctBy { it.id }.take(5)
+                        hit.record.id to hints
+                    }
+                } else {
+                    emptyMap()
+                }
+
+                val useCompactWire = compact || maxTokens <= 160
+                val envelopeOverhead = when {
+                    includeStats -> 220
+                    useCompactWire -> 24
+                    else -> 40
+                }
+
                 val packed = TokenEfficientRetrievalEngine.packResults(
                     query = query,
                     results = rawResults,
@@ -1089,18 +1356,66 @@ class McpJsonRpcHandler(
                     minConfidence = minConfidence,
                     folderFilter = args.str("folder"),
                     maxSnippetsPerRecord = maxSnippets,
-                    compact = compact
+                    compact = compact,
+                    includeStats = includeStats,
+                    linkedHintsByRecordId = linkedHints,
+                    envelopeOverheadChars = envelopeOverhead
                 )
 
-                buildMap {
-                    put("query", query)
-                    put("semantic_used", semantic)
-                    put("token_budget", packed.budget.toMap())
-                    if (format == "compact_md") {
+                packed.hits.forEach { MemorySalienceTracker.recordRecall(it.record.id) }
+
+                if (format == "compact_md") {
+                    buildMap {
+                        if (includeStats) put("token_budget", packed.budget.toMap())
                         put("compact_markdown", packed.compactMarkdown)
-                    } else {
-                        put("results", packed.hits.map { it.toProtocolMap(detail, compact) })
                     }
+                } else {
+                    val hitMaps = packed.hits.map { it.toProtocolMap(detail, useCompactWire, includeStats) }.toMutableList()
+                    val hardCharCap = (maxTokens * 4 * 1.08).toInt().coerceAtLeast(80)
+
+                    fun buildWirePayload(): Map<String, Any?> = buildMap {
+                        if (includeStats) {
+                            put("query", query.take(60))
+                            put("semantic_used", semantic)
+                            put("token_budget", packed.budget.toMap())
+                        }
+                        put("results", hitMaps)
+                        val omittedCount = packed.budget.omittedRecords.size + (packed.hits.size - hitMaps.size)
+                        if (omittedCount > 0 && !useCompactWire) {
+                            put("more", omittedCount)
+                        }
+                    }
+
+                    // P0-3 Final Wire Guard: enforce len(response_json) / 4 <= max_tokens * 1.1
+                    if (!includeStats) {
+                        while (hitMaps.size > 1 && mapAdapter.toJson(buildWirePayload()).length > hardCharCap) {
+                            hitMaps.removeAt(hitMaps.lastIndex)
+                        }
+                        if (hitMaps.size == 1 && mapAdapter.toJson(buildWirePayload()).length > hardCharCap) {
+                            val first = hitMaps[0].toMutableMap()
+                            val overflow = mapAdapter.toJson(buildWirePayload()).length - hardCharCap
+                            // Trim title & first snippet excerpt cleanly if tight budget (e.g. max_tokens=50)
+                            val titleKey = if (useCompactWire) "t" else "title"
+                            (first[titleKey] as? String)?.let { t ->
+                                if (t.length > 24) first[titleKey] = t.take(24).trimEnd() + "…"
+                            }
+                            @Suppress("UNCHECKED_CAST")
+                            val needlesList = (first[if (useCompactWire) "n" else "needles"] as? List<Map<String, Any>>)
+                            if (!needlesList.isNullOrEmpty()) {
+                                val n0 = needlesList.first().toMutableMap()
+                                n0.remove("h")
+                                n0.remove("heading")
+                                val exKey = if (useCompactWire) "t" else "excerpt"
+                                (n0[exKey] as? String)?.let { ex ->
+                                    val newLen = (ex.length - overflow - 12).coerceAtLeast(16)
+                                    if (ex.length > newLen) n0[exKey] = ex.take(newLen).trimEnd() + "…"
+                                }
+                                first[if (useCompactWire) "n" else "needles"] = listOf(n0)
+                            }
+                            hitMaps[0] = first
+                        }
+                    }
+                    buildWirePayload()
                 }
             }
 
@@ -1113,6 +1428,7 @@ class McpJsonRpcHandler(
                 ) {
                     throw SecurityException("Record '$recordId' is outside allowed scope or permissions")
                 }
+                MemorySalienceTracker.recordRecall(rec.id)
                 val slice = TokenEfficientRetrievalEngine.sliceRecord(
                     record = rec,
                     mode = args.str("mode") ?: "outline",
@@ -1131,7 +1447,7 @@ class McpJsonRpcHandler(
                 val query = args.str("query").orEmpty()
                 val defaultDetail = if (query.isNotBlank()) DetailLevel.SNIPPET else DetailLevel.FULL
                 val detail = DetailLevel.parse(args.str("detail"), defaultDetail)
-                val maxTokens = args.num("max_tokens")?.toInt() ?: 1200
+                val maxTokens = (args.num("max_tokens")?.toInt() ?: 1200).coerceAtLeast(20)
                 val compact = args.bool("compact")
 
                 val permittedRecords = mutableListOf<com.example.brain.core.model.HybridSearchResult>()
@@ -1144,6 +1460,7 @@ class McpJsonRpcHandler(
                     ) {
                         deniedOrMissing += id
                     } else {
+                        MemorySalienceTracker.recordRecall(rec.id)
                         permittedRecords += com.example.brain.core.model.HybridSearchResult(
                             record = rec,
                             totalScore = 1f,
@@ -1171,8 +1488,7 @@ class McpJsonRpcHandler(
                     "requested_count" to ids.size,
                     "returned_count" to packed.hits.size,
                     "unavailable_ids" to deniedOrMissing,
-                    "token_budget" to packed.budget.toMap(),
-                    "records" to packed.hits.map { it.toProtocolMap(detail, compact) }
+                    "records" to packed.hits.map { it.toProtocolMap(detail, compact || maxTokens <= 160) }
                 )
             }
 
@@ -1313,6 +1629,7 @@ class McpJsonRpcHandler(
             tags = existing.tags,
             changeSummary = args.str("change_summary") ?: "Updated via MCP"
         )
+        trackTouchedRecord(profile.id, saved.id)
         return mapOf(
             "record_id" to saved.id,
             "version" to saved.version,

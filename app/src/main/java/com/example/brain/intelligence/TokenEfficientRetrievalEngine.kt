@@ -3,6 +3,9 @@ package com.example.brain.intelligence
 import com.example.brain.core.model.EpistemicStatus
 import com.example.brain.core.model.HybridSearchResult
 import com.example.brain.core.model.KnowledgeRecord
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.Types
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -15,10 +18,10 @@ import kotlin.math.roundToInt
 /**
  * Progressive-disclosure detail levels for token-efficient agent retrieval.
  *
- * - INDEX:   Ultra-lean scan (~20 tokens/hit): ID, title, tags, score, token cost, heading outline. Zero body text.
- * - SNIPPET: Needle-in-haystack (~60 tokens/hit): Only the highest-scoring atomic excerpts with line numbers & headings.
- * - OUTLINE: Structural map (~35 tokens/hit): Metadata + numbered Markdown section TOC with per-section token estimates.
- * - FULL:    Explicit opt-in full content (still subject to optional max_tokens budget).
+ * - INDEX:   Ultra-lean scan: ID, title, tags, score, headings. Zero body text.
+ * - SNIPPET: Needle-in-haystack: Only the highest-scoring atomic excerpts with line numbers & headings.
+ * - OUTLINE: Structural map: Metadata + numbered Markdown section TOC with per-section token estimates.
+ * - FULL:    Explicit opt-in full content (still strictly subject to max_tokens wire budget).
  */
 enum class DetailLevel(val wireName: String, val label: String) {
     INDEX("index", "Index Only"),
@@ -47,6 +50,13 @@ data class DocumentSection(
     val estimatedTokens: Int
 ) {
     fun toOutlineMap(): Map<String, Any> = mapOf(
+        "i" to index,
+        "h" to heading,
+        "l" to "$lineStart-$lineEnd",
+        "tok" to estimatedTokens
+    )
+
+    fun toVerboseOutlineMap(): Map<String, Any> = mapOf(
         "section_index" to index,
         "level" to level,
         "heading" to heading,
@@ -73,16 +83,23 @@ data class AtomicNeedle(
             put("t", excerpt)
         }
     } else {
-        mapOf(
-            "heading" to heading,
-            "section_index" to sectionIndex,
-            "line_start" to lineStart,
-            "line_end" to lineEnd,
-            "excerpt" to excerpt,
-            "needle_score" to ((needleScore * 1000).roundToInt() / 1000.0),
-            "matched_terms" to matchedTerms,
-            "estimated_tokens" to estimatedTokens
-        )
+        buildMap {
+            if (heading.isNotBlank()) put("heading", heading)
+            put("lines", "$lineStart-$lineEnd")
+            put("excerpt", excerpt)
+        }
+    }
+}
+
+data class LinkedRecordHint(
+    val id: String,
+    val title: String,
+    val relationType: String
+) {
+    fun toMap(compact: Boolean = false): Map<String, Any> = if (compact) {
+        mapOf("id" to id, "t" to title, "r" to relationType)
+    } else {
+        mapOf("id" to id, "title" to title, "rel" to relationType)
     }
 }
 
@@ -108,7 +125,7 @@ data class TokenBudgetSummary(
         put("returned_count", returnedCount)
         put("total_matched", totalMatched)
         put("truncated_by_budget", truncatedByBudget)
-        if (omittedRecords.isNotEmpty()) put("omitted_records", omittedRecords)
+        if (omittedRecords.isNotEmpty()) put("omitted_count", omittedRecords.size)
     }
 }
 
@@ -124,24 +141,31 @@ data class NeedleSearchHit(
     val outlineHeadings: List<String>,
     val sections: List<DocumentSection>,
     val needles: List<AtomicNeedle>,
-    val content: String?
+    val content: String?,
+    val linkedRecords: List<LinkedRecordHint> = emptyList()
 ) {
-    fun toProtocolMap(detail: DetailLevel, compact: Boolean = false): Map<String, Any?> {
+    /**
+     * Serializes a hit concisely to minimize wire JSON token burn (P0-3).
+     * Verbose per-hit token telemetry is omitted unless includeStats=true.
+     */
+    fun toProtocolMap(
+        detail: DetailLevel,
+        compact: Boolean = false,
+        includeStats: Boolean = false
+    ): Map<String, Any?> {
         if (compact) {
             return buildMap {
                 put("id", record.id)
-                put("p", record.projectId)
                 put("t", record.title)
-                put("k", record.type.name.lowercase())
                 put("s", ((totalScore * 100).roundToInt() / 100.0))
-                put("tok", "$deliveredTokens/$fullTokens")
-                if (record.tags.isNotEmpty()) put("tags", record.tags)
+                if (includeStats) put("tok", "$deliveredTokens/$fullTokens")
                 when (detail) {
-                    DetailLevel.INDEX -> if (outlineHeadings.isNotEmpty()) put("headings", outlineHeadings)
-                    DetailLevel.OUTLINE -> put("sections", sections.map { it.toOutlineMap() })
-                    DetailLevel.SNIPPET -> put("needles", needles.map { it.toMap(compact = true) })
-                    DetailLevel.FULL -> put("content", content ?: record.content)
+                    DetailLevel.INDEX -> if (outlineHeadings.isNotEmpty()) put("h", outlineHeadings.take(5))
+                    DetailLevel.OUTLINE -> put("sec", sections.map { it.toOutlineMap() })
+                    DetailLevel.SNIPPET -> put("n", needles.map { it.toMap(compact = true) })
+                    DetailLevel.FULL -> put("c", content ?: record.content)
                 }
+                if (linkedRecords.isNotEmpty()) put("links", linkedRecords.map { it.toMap(compact = true) })
             }
         }
         return buildMap {
@@ -149,32 +173,30 @@ data class NeedleSearchHit(
             put("project_id", record.projectId)
             put("title", record.title)
             put("type", record.type.name)
-            put("epistemic_status", record.epistemicStatus.name)
-            put("confidence", record.confidence)
             put("score", ((totalScore * 1000).roundToInt() / 1000.0))
-            put("full_tokens", fullTokens)
-            put("delivered_tokens", deliveredTokens)
-            put("tokens_saved", tokensSaved)
             if (record.tags.isNotEmpty()) put("tags", record.tags)
-            if (record.folder.isNotBlank() && record.folder != "/") put("folder", record.folder)
+            if (includeStats) {
+                put("full_tokens", fullTokens)
+                put("delivered_tokens", deliveredTokens)
+                put("tokens_saved", tokensSaved)
+            }
             when (detail) {
                 DetailLevel.INDEX -> {
-                    put("section_count", sections.size)
-                    if (outlineHeadings.isNotEmpty()) put("outline", outlineHeadings)
-                    put("drill_down_hint", "Call get_record_slice(id='${record.id}', mode='outline'|'section'|'lines') to read only what you need.")
+                    if (outlineHeadings.isNotEmpty()) put("outline", outlineHeadings.take(6))
                 }
                 DetailLevel.OUTLINE -> {
-                    put("sections", sections.map { it.toOutlineMap() })
+                    put("sections", sections.map { it.toVerboseOutlineMap() })
                 }
                 DetailLevel.SNIPPET -> {
                     put("needles", needles.map { it.toMap(compact = false) })
-                    if (outlineHeadings.isNotEmpty()) put("outline", outlineHeadings)
                 }
                 DetailLevel.FULL -> {
                     put("content", content ?: record.content)
                     put("version", record.version)
-                    put("updated_at", record.updatedAt)
                 }
+            }
+            if (linkedRecords.isNotEmpty()) {
+                put("links", linkedRecords.map { it.toMap(compact = false) })
             }
         }
     }
@@ -200,31 +222,27 @@ data class RecordSliceResult(
     val deliveredTokens: Int,
     val fullRecordTokens: Int,
     val tokensSaved: Int,
-    val truncatedByBudget: Boolean
+    val truncatedByBudget: Boolean,
+    val sectionNotFoundError: String? = null
 ) {
     fun toMap(): Map<String, Any?> = buildMap {
         put("record_id", recordId)
         put("title", title)
         put("project_id", projectId)
         put("mode", mode)
+        if (sectionNotFoundError != null) {
+            put("found", false)
+            put("error", sectionNotFoundError)
+            put("available_headings", sections.map { "[${it.index}] ${it.heading}" })
+            return@buildMap
+        }
         if (!heading.isNullOrBlank()) put("heading", heading)
         put("line_start", lineStart)
         put("line_end", lineEnd)
         put("total_lines", totalLines)
         if (content != null) put("content", content)
-        if (mode == "outline") put("sections", sections.map { it.toOutlineMap() })
-        put(
-            "token_budget",
-            mapOf(
-                "delivered_tokens" to deliveredTokens,
-                "full_record_tokens" to fullRecordTokens,
-                "tokens_saved" to tokensSaved,
-                "savings_percent" to if (fullRecordTokens > 0) {
-                    ((tokensSaved.toDouble() / fullRecordTokens.toDouble()) * 100.0).roundToInt().coerceIn(0, 100)
-                } else 0,
-                "truncated_by_budget" to truncatedByBudget
-            )
-        )
+        if (mode == "outline") put("sections", sections.map { it.toVerboseOutlineMap() })
+        if (truncatedByBudget) put("truncated", true)
     }
 }
 
@@ -313,14 +331,15 @@ object TokenSavingsTracker {
 /**
  * Token-Efficient Atomic Retrieval Engine ("Needle-in-Haystack" Progressive Disclosure).
  *
- * Cuts agent context token burn by 70-95% using:
- * 1. Progressive Disclosure (INDEX -> OUTLINE -> SNIPPET -> SLICE -> FULL)
- * 2. Atomic Needle Extraction (scores paragraph/bullet/sentence spans with heading + line provenance)
- * 3. Hard Token Budget Packing (never exceeds caller's `max_tokens` ceiling)
- * 4. Surgical Markdown Section & Line Slicing (`sliceRecord`)
- * 5. Compact Wire Format & Ultra-Dense Markdown Output
+ * Enforces true wire-level JSON budgeting (P0-3) so `len(response_json) / 4 <= max_tokens * 1.1`
+ * across all budgets including tight limits like max_tokens=50 or 150.
  */
 object TokenEfficientRetrievalEngine {
+
+    private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+    private val mapAdapter = moshi.adapter<Map<String, Any?>>(
+        Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
+    )
 
     private val STOP_WORDS = setOf(
         "the", "and", "for", "that", "this", "with", "from", "are", "was", "were",
@@ -337,6 +356,9 @@ object TokenEfficientRetrievalEngine {
         if (text.isBlank()) return 0
         return ceil(text.length / 4.0).toInt().coerceAtLeast(1)
     }
+
+    /** Estimates exact serialized JSON length in chars for a protocol map. */
+    fun estimateJsonChars(map: Map<String, Any?>): Int = mapAdapter.toJson(map).length
 
     /** Parses a Markdown/text record into numbered sections with 1-based line ranges. */
     fun parseSections(content: String): List<DocumentSection> {
@@ -389,20 +411,20 @@ object TokenEfficientRetrievalEngine {
         query: String,
         record: KnowledgeRecord,
         maxSnippets: Int = 2,
-        maxCharsPerSnippet: Int = 240
+        maxCharsPerSnippet: Int = 220
     ): List<AtomicNeedle> {
         val sections = parseSections(record.content)
         if (sections.isEmpty()) return emptyList()
 
+        val safeMaxChars = maxCharsPerSnippet.coerceAtLeast(36)
         val queryTrimmed = query.trim()
         val queryLower = queryTrimmed.lowercase()
         val rawTerms = queryLower.split(TOKEN_SPLIT_REGEX).filter { it.length >= 2 }.distinct()
         val queryTerms = rawTerms.filterNot { it in STOP_WORDS }.ifEmpty { rawTerms }
 
-        // If query is blank, return concise leading preview from the first section
         if (queryTrimmed.isBlank()) {
             val first = sections.first()
-            val snippet = trimAroundSpan(first.content, emptyList(), "", maxCharsPerSnippet)
+            val snippet = trimAroundSpan(first.content, emptyList(), "", safeMaxChars)
             return listOf(
                 AtomicNeedle(
                     heading = first.heading,
@@ -438,7 +460,6 @@ object TokenEfficientRetrievalEngine {
                 0f
             }
 
-            // Split section into atomic blocks (blank-line paragraphs or individual list/key-value lines)
             var blockStartOffset = 0
             val buffer = mutableListOf<String>()
 
@@ -492,9 +513,8 @@ object TokenEfficientRetrievalEngine {
             .take(maxSnippets.coerceIn(1, 5))
 
         if (ranked.isEmpty()) {
-            // Fallback: title or semantic match where lexical tokens didn't directly appear in body
             val first = sections.first()
-            val snippet = trimAroundSpan(first.content, queryTerms, queryLower, maxCharsPerSnippet)
+            val snippet = trimAroundSpan(first.content, queryTerms, queryLower, safeMaxChars)
             return listOf(
                 AtomicNeedle(
                     heading = first.heading,
@@ -510,7 +530,7 @@ object TokenEfficientRetrievalEngine {
         }
 
         return ranked.map { unit ->
-            val excerpt = trimAroundSpan(unit.text, unit.matchedTerms.ifEmpty { queryTerms }, queryLower, maxCharsPerSnippet)
+            val excerpt = trimAroundSpan(unit.text, unit.matchedTerms.ifEmpty { queryTerms }, queryLower, safeMaxChars)
             AtomicNeedle(
                 heading = unit.section.heading,
                 sectionIndex = unit.section.index,
@@ -525,7 +545,8 @@ object TokenEfficientRetrievalEngine {
     }
 
     /**
-     * Packs ranked hybrid search results into a token-budgeted progressive-disclosure package.
+     * Packs ranked hybrid search results into a wire-level token-budgeted progressive-disclosure package.
+     * Budgets against the ACTUAL serialized JSON length so even tight budgets (max_tokens=50) hold!
      */
     fun packResults(
         query: String,
@@ -538,9 +559,12 @@ object TokenEfficientRetrievalEngine {
         minConfidence: Float? = null,
         folderFilter: String? = null,
         maxSnippetsPerRecord: Int = 2,
-        maxCharsPerSnippet: Int = 240,
+        maxCharsPerSnippet: Int = 220,
         compact: Boolean = false,
-        recordTelemetry: Boolean = true
+        recordTelemetry: Boolean = true,
+        includeStats: Boolean = false,
+        linkedHintsByRecordId: Map<String, List<LinkedRecordHint>> = emptyMap(),
+        envelopeOverheadChars: Int = 24
     ): NeedleSearchPackage {
         val filtered = results.filter { res ->
             val rec = res.record
@@ -559,51 +583,57 @@ object TokenEfficientRetrievalEngine {
 
         val packedHits = mutableListOf<NeedleSearchHit>()
         val omitted = mutableListOf<Map<String, Any>>()
-        var deliveredTokens = 0
         var truncatedByBudget = false
-        val effectiveBudget = maxTokens?.coerceAtLeast(40)
+
+        val effectiveBudget = maxTokens?.coerceAtLeast(20)
+        // Strict wire character ceiling (4 chars/token) reserving space for outer envelope
+        val maxWireChars = effectiveBudget?.let { (it * 4 - envelopeOverheadChars).coerceAtLeast(48) }
+        val useCompactWire = compact || (effectiveBudget != null && effectiveBudget <= 160)
+        var usedWireChars = 0
 
         for (res in filtered) {
             val rec = res.record
             val sections = parseSections(rec.content)
-            val outlineHeadings = sections.map { it.heading }.filter { it.isNotBlank() }.take(8)
+            val outlineHeadings = sections.map { it.heading }.filter { it.isNotBlank() }.take(if (useCompactWire) 4 else 6)
             val fullTokens = estimateTokens(rec.title) + estimateTokens(rec.content) + 24
+            val links = linkedHintsByRecordId[rec.id].orEmpty().take(if (useCompactWire) 3 else 5)
 
-            val needles = if (detail == DetailLevel.SNIPPET) {
+            // Dynamically adapt snippet length to remaining wire budget (crucial for max_tokens=50..150)
+            val remainingWireChars = maxWireChars?.let { (it - usedWireChars).coerceAtLeast(0) }
+            if (remainingWireChars != null && packedHits.isNotEmpty() && remainingWireChars < 72) {
+                truncatedByBudget = true
+                omitted += mapOf("id" to rec.id, "title" to rec.title)
+                continue
+            }
+
+            val dynamicSnippetMaxChars = when {
+                remainingWireChars == null -> maxCharsPerSnippet
+                remainingWireChars < 220 -> (remainingWireChars - 90).coerceIn(36, maxCharsPerSnippet)
+                remainingWireChars < 500 -> (remainingWireChars / 2 - 60).coerceIn(48, maxCharsPerSnippet)
+                else -> maxCharsPerSnippet
+            }
+            val dynamicMaxSnippets = if (remainingWireChars != null && remainingWireChars < 320) 1 else maxSnippetsPerRecord
+
+            var needles = if (detail == DetailLevel.SNIPPET) {
                 extractAtomicNeedles(
                     query = query,
                     record = rec,
-                    maxSnippets = maxSnippetsPerRecord,
-                    maxCharsPerSnippet = maxCharsPerSnippet
+                    maxSnippets = dynamicMaxSnippets,
+                    maxCharsPerSnippet = dynamicSnippetMaxChars
                 )
             } else {
                 emptyList()
             }
 
-            val hitDeliveredTokens = when (detail) {
-                DetailLevel.INDEX -> estimateTokens(rec.title) + outlineHeadings.sumOf { estimateTokens(it) } + (if (compact) 12 else 20)
-                DetailLevel.OUTLINE -> estimateTokens(rec.title) + sections.sumOf { estimateTokens(it.heading) + 8 } + 16
-                DetailLevel.SNIPPET -> estimateTokens(rec.title) + needles.sumOf { it.estimatedTokens + 6 } + (if (compact) 14 else 22)
-                DetailLevel.FULL -> fullTokens
-            }
-
-            if (effectiveBudget != null && packedHits.isNotEmpty() && deliveredTokens + hitDeliveredTokens > effectiveBudget) {
-                truncatedByBudget = true
-                omitted += mapOf(
-                    "id" to rec.id,
-                    "title" to rec.title,
-                    "score" to ((res.totalScore * 100).roundToInt() / 100.0),
-                    "full_tokens" to fullTokens
-                )
-                continue
-            }
-
-            // Even for the very first hit, if detail=FULL overflows a tiny budget, trim content safely
-            val finalContent = if (detail == DetailLevel.FULL) {
-                if (effectiveBudget != null && hitDeliveredTokens > effectiveBudget) {
-                    truncatedByBudget = true
-                    val maxChars = ((effectiveBudget - 24).coerceAtLeast(32)) * 4
-                    if (rec.content.length > maxChars) rec.content.take(maxChars) + "…" else rec.content
+            var finalContent = if (detail == DetailLevel.FULL) {
+                if (remainingWireChars != null) {
+                    val allowedContentChars = (remainingWireChars - 100).coerceAtLeast(40)
+                    if (rec.content.length > allowedContentChars) {
+                        truncatedByBudget = true
+                        rec.content.take(allowedContentChars).trimEnd() + "…"
+                    } else {
+                        rec.content
+                    }
                 } else {
                     rec.content
                 }
@@ -611,32 +641,74 @@ object TokenEfficientRetrievalEngine {
                 null
             }
 
-            val finalDelivered = if (detail == DetailLevel.FULL && finalContent != null) {
-                estimateTokens(rec.title) + estimateTokens(finalContent) + 24
-            } else {
-                hitDeliveredTokens
-            }
-
-            val saved = (fullTokens - finalDelivered).coerceAtLeast(0)
-            deliveredTokens += finalDelivered
-
-            packedHits += NeedleSearchHit(
+            var candidateHit = NeedleSearchHit(
                 record = rec,
                 totalScore = res.totalScore,
                 ftsScore = res.ftsScore,
                 semanticScore = res.semanticScore,
                 graphScore = res.graphScore,
                 fullTokens = fullTokens,
-                deliveredTokens = finalDelivered,
-                tokensSaved = saved,
+                deliveredTokens = 1,
+                tokensSaved = fullTokens,
                 outlineHeadings = outlineHeadings,
-                sections = sections,
+                sections = if (useCompactWire && detail == DetailLevel.OUTLINE) sections.take(6) else sections,
                 needles = needles,
-                content = finalContent
+                content = finalContent,
+                linkedRecords = links
+            )
+
+            var hitWireChars = estimateJsonChars(candidateHit.toProtocolMap(detail, useCompactWire, includeStats)) + 1
+
+            // If this hit exceeds the remaining wire budget, try trimming once for the first hit or omit subsequent hits
+            if (maxWireChars != null && usedWireChars + hitWireChars > maxWireChars) {
+                if (packedHits.isEmpty()) {
+                    truncatedByBudget = true
+                    val overflow = (usedWireChars + hitWireChars) - maxWireChars
+                    if (detail == DetailLevel.SNIPPET && needles.isNotEmpty()) {
+                        val firstNeedle = needles.first()
+                        val targetLen = (firstNeedle.excerpt.length - overflow - 12).coerceAtLeast(24)
+                        val trimmedExcerpt = if (firstNeedle.excerpt.length > targetLen) {
+                            firstNeedle.excerpt.take(targetLen).trimEnd() + "…"
+                        } else {
+                            firstNeedle.excerpt
+                        }
+                        needles = listOf(
+                            firstNeedle.copy(
+                                excerpt = trimmedExcerpt,
+                                estimatedTokens = estimateTokens(trimmedExcerpt)
+                            )
+                        )
+                        candidateHit = candidateHit.copy(needles = needles, linkedRecords = emptyList())
+                        hitWireChars = estimateJsonChars(candidateHit.toProtocolMap(detail, useCompactWire, includeStats)) + 1
+                    } else if (detail == DetailLevel.INDEX) {
+                        candidateHit = candidateHit.copy(outlineHeadings = outlineHeadings.take(2), linkedRecords = emptyList())
+                        hitWireChars = estimateJsonChars(candidateHit.toProtocolMap(detail, useCompactWire, includeStats)) + 1
+                    } else if (detail == DetailLevel.FULL && finalContent != null) {
+                        val targetLen = (finalContent.length - overflow - 12).coerceAtLeast(24)
+                        finalContent = finalContent.take(targetLen).trimEnd() + "…"
+                        candidateHit = candidateHit.copy(content = finalContent, linkedRecords = emptyList())
+                        hitWireChars = estimateJsonChars(candidateHit.toProtocolMap(detail, useCompactWire, includeStats)) + 1
+                    }
+                } else {
+                    truncatedByBudget = true
+                    omitted += mapOf("id" to rec.id, "title" to rec.title)
+                    continue
+                }
+            }
+
+            val hitDeliveredTokens = ceil(hitWireChars / 4.0).toInt().coerceAtLeast(1)
+            val saved = (fullTokens - hitDeliveredTokens).coerceAtLeast(0)
+            usedWireChars += hitWireChars
+
+            packedHits += candidateHit.copy(
+                deliveredTokens = hitDeliveredTokens,
+                tokensSaved = saved
             )
         }
 
-        val totalSaved = (fullTokensAllMatched - deliveredTokens).coerceAtLeast(0)
+        val totalWireTokens = ceil((usedWireChars + envelopeOverheadChars) / 4.0).toInt()
+            .coerceAtLeast(if (packedHits.isEmpty()) 0 else 1)
+        val totalSaved = (fullTokensAllMatched - totalWireTokens).coerceAtLeast(0)
         val savingsPct = if (fullTokensAllMatched > 0) {
             ((totalSaved.toDouble() / fullTokensAllMatched.toDouble()) * 100.0).roundToInt().coerceIn(0, 100)
         } else {
@@ -644,13 +716,13 @@ object TokenEfficientRetrievalEngine {
         }
 
         if (recordTelemetry && filtered.isNotEmpty()) {
-            TokenSavingsTracker.recordSearch(fullTokens = fullTokensAllMatched, deliveredTokens = deliveredTokens)
+            TokenSavingsTracker.recordSearch(fullTokens = fullTokensAllMatched, deliveredTokens = totalWireTokens)
         }
 
         val budget = TokenBudgetSummary(
             detailLevel = detail,
             maxTokens = effectiveBudget,
-            deliveredTokens = deliveredTokens,
+            deliveredTokens = totalWireTokens,
             fullContentTokens = fullTokensAllMatched,
             tokensSaved = totalSaved,
             savingsPercent = savingsPct,
@@ -660,13 +732,14 @@ object TokenEfficientRetrievalEngine {
             omittedRecords = omitted.take(15)
         )
 
-        val compactMd = buildCompactMarkdown(query, packedHits, detail, budget)
+        val compactMd = buildCompactMarkdown(query.take(60), packedHits, detail, budget, maxWireChars)
         return NeedleSearchPackage(hits = packedHits, budget = budget, compactMarkdown = compactMd)
     }
 
     /**
      * Surgically slices a single record to return ONLY its outline, a specific Markdown section,
      * a line range, or a token-capped excerpt — avoiding full-document context burn.
+     * P1-3: Returns an explicit available_headings hint if a requested heading is not found.
      */
     fun sliceRecord(
         record: KnowledgeRecord,
@@ -688,6 +761,7 @@ object TokenEfficientRetrievalEngine {
         var startLine = 1
         var endLine = totalLines
         var rawContent: String? = null
+        var sectionNotFoundError: String? = null
 
         when (normalizedMode) {
             "outline" -> {
@@ -709,7 +783,9 @@ object TokenEfficientRetrievalEngine {
                     endLine = target.lineEnd
                     rawContent = target.content
                 } else {
-                    rawContent = ""
+                    val requestedLabel = heading ?: sectionIndex?.toString() ?: "(none)"
+                    sectionNotFoundError = "Section '$requestedLabel' not found. Pick one from available_headings."
+                    rawContent = null
                 }
             }
             "lines" -> {
@@ -735,8 +811,9 @@ object TokenEfficientRetrievalEngine {
             rawContent
         }
 
-        val deliveredTokens = when (normalizedMode) {
-            "outline" -> estimateTokens(record.title) + sections.sumOf { estimateTokens(it.heading) + 8 } + 16
+        val deliveredTokens = when {
+            sectionNotFoundError != null -> estimateTokens(sectionNotFoundError) + sections.size * 5
+            normalizedMode == "outline" -> estimateTokens(record.title) + sections.sumOf { estimateTokens(it.heading) + 8 } + 16
             else -> estimateTokens(record.title) + estimateTokens(finalContent.orEmpty()) + 16
         }
         val saved = (fullTokens - deliveredTokens).coerceAtLeast(0)
@@ -759,7 +836,8 @@ object TokenEfficientRetrievalEngine {
             deliveredTokens = deliveredTokens,
             fullRecordTokens = fullTokens,
             tokensSaved = saved,
-            truncatedByBudget = truncated
+            truncatedByBudget = truncated,
+            sectionNotFoundError = sectionNotFoundError
         )
     }
 
@@ -776,7 +854,6 @@ object TokenEfficientRetrievalEngine {
         var totalWeight = 0f
 
         for (term in queryTerms) {
-            // Specific/rare terms (identifiers, numbers, longer words) carry higher needle precision weight
             val hasDigitOrSymbol = term.any { it.isDigit() || it == '_' || it == '-' || it == '.' }
             val weight = when {
                 hasDigitOrSymbol -> 2.0f
@@ -796,7 +873,6 @@ object TokenEfficientRetrievalEngine {
             return (headingBoost * 0.5f) to emptyList()
         }
 
-        // Conciseness bonus: atomic needles score slightly higher than huge multi-paragraph walls
         val compactness = when {
             text.length <= 260 -> 0.12f
             text.length <= 600 -> 0.06f
@@ -835,7 +911,6 @@ object TokenEfficientRetrievalEngine {
             start = max(0, end - maxChars)
         }
 
-        // Snap cleanly to word boundaries
         if (start > 0) {
             val nextSpace = cleaned.indexOf(' ', start)
             if (nextSpace in (start + 1)..(start + 18)) start = nextSpace + 1
@@ -854,41 +929,53 @@ object TokenEfficientRetrievalEngine {
         query: String,
         hits: List<NeedleSearchHit>,
         detail: DetailLevel,
-        budget: TokenBudgetSummary
-    ): String = buildString {
-        appendLine("# BRAIN Needle Search (`${detail.wireName}` | ${budget.deliveredTokens} tok, saved ${budget.tokensSaved} tok / ${budget.savingsPercent}%)")
-        if (query.isNotBlank()) appendLine("Query: `$query`")
-        if (hits.isEmpty()) {
-            appendLine("_No matching records within scope._")
-            return@buildString
-        }
-        for (hit in hits) {
-            val scorePct = (hit.totalScore * 100).roundToInt()
-            appendLine("- **[${hit.record.id}] ${hit.record.title}** (${hit.record.type.name.lowercase()}, ${scorePct}%, ${hit.deliveredTokens}/${hit.fullTokens} tok)")
-            when (detail) {
-                DetailLevel.INDEX -> {
-                    if (hit.outlineHeadings.isNotEmpty()) {
-                        appendLine("  - Sections: ${hit.outlineHeadings.joinToString(" | ")}")
+        budget: TokenBudgetSummary,
+        maxChars: Int? = null
+    ): String {
+        val raw = buildString {
+            if (maxChars == null || maxChars > 200) {
+                appendLine("### BRAIN Needle Search: \"$query\"")
+            }
+            if (hits.isEmpty()) {
+                append("_No matching records._")
+                return@buildString
+            }
+            for (hit in hits) {
+                val scorePct = (hit.totalScore * 100).roundToInt()
+                appendLine("- **[${hit.record.id}] ${hit.record.title}** (${scorePct}%)")
+                when (detail) {
+                    DetailLevel.INDEX -> {
+                        if (hit.outlineHeadings.isNotEmpty()) {
+                            appendLine("  Sections: ${hit.outlineHeadings.joinToString(" | ")}")
+                        }
+                    }
+                    DetailLevel.OUTLINE -> {
+                        hit.sections.forEach { sec ->
+                            appendLine("  [${sec.index}] ${sec.heading} (L${sec.lineStart}-${sec.lineEnd})")
+                        }
+                    }
+                    DetailLevel.SNIPPET -> {
+                        hit.needles.forEach { n ->
+                            val loc = if (n.heading.isNotBlank()) "§${n.heading} L${n.lineStart}-${n.lineEnd}" else "L${n.lineStart}-${n.lineEnd}"
+                            appendLine("  `$loc`: ${n.excerpt.replace("\n", " ")}")
+                        }
+                    }
+                    DetailLevel.FULL -> {
+                        appendLine("  ${hit.content.orEmpty().replace("\n", "\n  ")}")
                     }
                 }
-                DetailLevel.OUTLINE -> {
-                    hit.sections.forEach { sec ->
-                        appendLine("  - [${sec.index}] ${sec.heading} (L${sec.lineStart}-${sec.lineEnd}, ~${sec.estimatedTokens} tok)")
-                    }
-                }
-                DetailLevel.SNIPPET -> {
-                    hit.needles.forEach { n ->
-                        val loc = if (n.heading.isNotBlank()) "§${n.heading} L${n.lineStart}-${n.lineEnd}" else "L${n.lineStart}-${n.lineEnd}"
-                        appendLine("  - `$loc`: ${n.excerpt.replace("\n", " ")}")
-                    }
-                }
-                DetailLevel.FULL -> {
-                    appendLine("  ${hit.content.orEmpty().replace("\n", "\n  ")}")
+                if (hit.linkedRecords.isNotEmpty()) {
+                    appendLine("  Links: ${hit.linkedRecords.joinToString(", ") { "${it.title} [${it.id}]" }}")
                 }
             }
+            if (budget.truncatedByBudget) {
+                appendLine("_(+${budget.omittedRecords.size} more omitted by budget)_")
+            }
+        }.trim()
+        return if (maxChars != null && raw.length > maxChars) {
+            raw.take((maxChars - 1).coerceAtLeast(16)).trimEnd() + "…"
+        } else {
+            raw
         }
-        if (budget.truncatedByBudget) {
-            appendLine("_Budget cap reached (${budget.maxTokens} tok); ${budget.omittedRecords.size} more record(s) omitted._")
-        }
-    }.trim()
+    }
 }

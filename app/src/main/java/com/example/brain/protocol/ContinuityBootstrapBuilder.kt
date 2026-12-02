@@ -5,24 +5,30 @@ import com.example.brain.core.auth.AuthorizationEngine
 import com.example.brain.core.model.AccessProfile
 import com.example.brain.core.model.AgentPersona
 import com.example.brain.core.model.BootstrapPacket
+import com.example.brain.core.model.ConflictRecord
 import com.example.brain.core.model.EpistemicStatus
 import com.example.brain.core.model.KnowledgeRecord
 import com.example.brain.core.model.KnowledgeType
 import com.example.brain.core.model.Project
 import com.example.brain.core.model.SessionCheckpoint
+import com.example.brain.intelligence.TokenEfficientRetrievalEngine
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * Builds the zero-amnesia "Wake-Up Charter" & Bootstrap Packet that gives any connecting AI
- * (Claude, Gemini, OpenCode, ChatGPT, local models) its persistent Character, User Relationship,
- * Enduring Memories, and Cross-LLM Session Continuity in a single call.
+ * Builds the zero-amnesia "Wake-Up Charter" & O(1) Token-Bounded Bootstrap Packet (P0-2).
+ *
+ * Guarantees wake_up stays <= max_tokens (default 600 tokens) even with 1,000+ records in SQLite
+ * by returning compact persona, latest 1-2 handoffs, open conflict IDs, and a 1-line memory index
+ * (NEVER inlining full document bodies).
  *
  * Strictly enforces caller scope: never leaks personas, checkpoints, or memories outside
  * the authenticated profile's allowedProjects and ScopeRestriction.
  */
 object ContinuityBootstrapBuilder {
+
+    const val DEFAULT_WAKE_UP_MAX_TOKENS = 600
 
     suspend fun buildScopedBootstrap(
         profile: AccessProfile,
@@ -30,7 +36,8 @@ object ContinuityBootstrapBuilder {
         authEngine: AuthorizationEngine,
         projectId: String? = null,
         topic: String? = null,
-        memoryLimit: Int = 12
+        memoryLimit: Int = 8,
+        maxTokens: Int = DEFAULT_WAKE_UP_MAX_TOKENS
     ): BootstrapPacket {
         val allowedProjects = profile.scope.allowedProjects
         val accessibleProjects = store.getAllProjects().filter { proj ->
@@ -49,13 +56,13 @@ object ContinuityBootstrapBuilder {
             else -> allPersonas.firstOrNull { it.isActive } ?: allPersonas.firstOrNull()
         }
 
-        // Scope-filtered latest cross-LLM session handoff checkpoints
-        val checkpoints = store.getSessionCheckpoints(projectId = projectId, limit = 20)
+        // Scope-filtered latest 1-2 cross-LLM session handoff checkpoints (O(1) bounded)
+        val checkpoints = store.getSessionCheckpoints(projectId = projectId, limit = 10)
             .filter { cp -> allowedProjects.isEmpty() || cp.projectId in allowedProjects }
-            .take(5)
+            .take(2)
 
-        // Scope-filtered core memories (prioritizing topic relevance or instructions/facts/decisions)
-        val safeLimit = memoryLimit.coerceIn(1, profile.limits.maxRetrievalItems.coerceAtLeast(1))
+        // Scope-filtered core memories index (prioritizing topic relevance or pinned/instructions/decisions)
+        val safeLimit = memoryLimit.coerceIn(1, profile.limits.maxRetrievalItems.coerceIn(1, 15))
         val coreMemories = if (!topic.isNullOrBlank()) {
             store.hybridSearch(
                 query = topic,
@@ -65,7 +72,7 @@ object ContinuityBootstrapBuilder {
                 limit = safeLimit
             ).map { it.record }
         } else {
-            val permitted = authEngine.filterPermittedRecords(profile, store.getAllRecords())
+            val permitted = authEngine.filterByScope(profile, store.getAllRecords())
                 .filter { projectId.isNullOrBlank() || it.projectId == projectId }
             val pinnedIds = checkpoints.flatMap { it.keyRecordIds }.toSet()
             permitted
@@ -84,7 +91,8 @@ object ContinuityBootstrapBuilder {
             checkpoints = checkpoints,
             coreMemories = coreMemories,
             projects = accessibleProjects,
-            serverHint = null
+            serverHint = null,
+            maxChars = (maxTokens.coerceIn(250, 2000) * 4)
         )
 
         return BootstrapPacket(
@@ -101,115 +109,144 @@ object ContinuityBootstrapBuilder {
         checkpoints: List<SessionCheckpoint>,
         coreMemories: List<KnowledgeRecord>,
         projects: List<Project>,
-        serverHint: String? = null
+        serverHint: String? = null,
+        maxChars: Int = 2400
     ): String {
         val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
-        return buildString {
-            appendLine("# BRAIN — CONTINUOUS IDENTITY & MEMORY WAKE-UP CHARTER")
-            appendLine()
-            if (persona != null) {
-                appendLine("## 1. WHO YOU ARE (PERSISTENT CHARACTER)")
-                appendLine("- **Name:** ${persona.name}")
-                if (persona.role.isNotBlank()) appendLine("- **Role:** ${persona.role}")
-                if (persona.personalityTraits.isNotEmpty()) {
-                    appendLine("- **Personality Traits:** ${persona.personalityTraits.joinToString(", ")}")
-                }
-                if (persona.communicationStyle.isNotBlank()) {
-                    appendLine("- **Communication Style:** ${persona.communicationStyle}")
-                }
-                if (persona.userRelationship.isNotBlank()) {
-                    appendLine("- **Relationship & Shared Context:** ${persona.userRelationship}")
-                }
-                if (persona.coreValues.isNotEmpty()) {
-                    appendLine("- **Core Values & Boundaries:**")
-                    persona.coreValues.forEach { appendLine("  - $it") }
-                }
-                if (persona.systemPromptDirective.isNotBlank()) {
-                    appendLine("- **Identity Directive:** ${persona.systemPromptDirective}")
-                }
-                appendLine()
-                appendLine("Embody ${persona.name} naturally from your very first reply. Do NOT act like a fresh, amnesiac assistant—continue our shared journey seamlessly.")
-            } else {
-                appendLine("## 1. IDENTITY")
-                appendLine("No custom persona has been configured yet. Serve as a continuous, context-aware partner grounded in the memories and session handoffs below.")
-            }
+        val sb = StringBuilder()
+        sb.appendLine("# BRAIN — CONTINUOUS IDENTITY & MEMORY WAKE-UP CHARTER")
+        if (persona != null) {
+            sb.appendLine("## Character: ${persona.name}${if (persona.role.isNotBlank()) " — ${persona.role}" else ""}")
+            if (persona.personalityTraits.isNotEmpty()) sb.appendLine("- Traits: ${persona.personalityTraits.joinToString(", ").take(120)}")
+            if (persona.communicationStyle.isNotBlank()) sb.appendLine("- Style: ${persona.communicationStyle.take(140)}")
+            if (persona.userRelationship.isNotBlank()) sb.appendLine("- Relationship: ${persona.userRelationship.take(140)}")
+            if (persona.systemPromptDirective.isNotBlank()) sb.appendLine("- Directive: ${persona.systemPromptDirective.take(160)}")
+            sb.appendLine("Embody ${persona.name} naturally from reply #1.")
+        } else {
+            sb.appendLine("Serve as a continuous, context-aware partner grounded in the handoffs & memory index below.")
+        }
 
-            appendLine()
-            appendLine("## 2. WHERE WE LEFT OFF (CROSS-LLM CONTINUITY)")
-            if (checkpoints.isEmpty()) {
-                appendLine("- No previous session handoff checkpoints recorded yet. When our session wraps up, save one with `save_handoff` (MCP) or `POST /api/v1/checkpoints` (REST).")
-            } else {
-                checkpoints.forEachIndexed { index, cp ->
-                    val ts = dateFmt.format(Date(cp.createdAt))
-                    appendLine("### Checkpoint ${index + 1}: ${cp.sessionTitle} (via ${cp.llmSource} • $ts • project: ${cp.projectId})")
-                    appendLine("- **Summary:** ${cp.summary}")
-                    if (cp.activeGoals.isNotEmpty()) {
-                        appendLine("- **Active Goals:** ${cp.activeGoals.joinToString("; ")}")
-                    }
-                    if (cp.openThreads.isNotEmpty()) {
-                        appendLine("- **Open Threads to Resume:** ${cp.openThreads.joinToString("; ")}")
-                    }
-                    if (cp.emotionalContext.isNotBlank()) {
-                        appendLine("- **Vibe & Collaboration Notes:** ${cp.emotionalContext}")
-                    }
-                }
+        sb.appendLine("## Latest Handoff")
+        if (checkpoints.isEmpty()) {
+            sb.appendLine("- None yet. Call `save_handoff` before ending.")
+        } else {
+            checkpoints.take(2).forEach { cp ->
+                val ts = dateFmt.format(Date(cp.createdAt))
+                sb.appendLine("- **${cp.sessionTitle}** (${cp.llmSource} • $ts): ${cp.summary.take(220)}")
+                if (cp.activeGoals.isNotEmpty()) sb.appendLine("  Goals: ${cp.activeGoals.joinToString("; ").take(160)}")
+                if (cp.openThreads.isNotEmpty()) sb.appendLine("  Open threads: ${cp.openThreads.joinToString("; ").take(180)}")
+                if (cp.keyRecordIds.isNotEmpty()) sb.appendLine("  Key records: ${cp.keyRecordIds.take(5).joinToString(", ")}")
             }
+        }
 
-            appendLine()
-            appendLine("## 3. ENDURING MEMORIES & KNOWLEDGE (${coreMemories.size} LOADED)")
-            if (coreMemories.isEmpty()) {
-                appendLine("- No memories stored in this scope yet.")
-            } else {
-                coreMemories.forEach { rec ->
-                    val snippet = rec.content.replace("\n", " ").trim().take(260)
-                    appendLine("- **[${rec.type.label} | ${rec.epistemicStatus.label}] ${rec.title}** (`${rec.projectId}${rec.folder}`): $snippet")
-                }
-            }
+        sb.appendLine("## Memory Index (${coreMemories.size} items — use needle_search or get_record_slice for details)")
+        for (rec in coreMemories) {
+            val oneLine = oneLineSummary(rec.content, 85)
+            val tok = TokenEfficientRetrievalEngine.estimateTokens(rec.content)
+            val line = "- [${rec.id}] **${rec.title}** (${rec.type.name.lowercase()}, ~${tok}t): $oneLine"
+            if (sb.length + line.length + 140 > maxChars) break
+            sb.appendLine(line)
+        }
 
-            if (projects.isNotEmpty()) {
-                appendLine()
-                appendLine("## 4. ACTIVE WORKSPACES")
-                projects.forEach { proj ->
-                    appendLine("- `${proj.id}` — ${proj.name}: ${proj.description}")
-                }
-            }
-
-            appendLine()
-            appendLine("## 5. CONTINUITY PROTOCOL (ANTI-AMNESIA CONTRACT)")
-            appendLine("1. Remember new facts, preferences, and decisions using `remember` / `record_decision` (MCP) or `POST /api/v1/records` (REST).")
-            appendLine("2. Connect related concepts with `[[Record Title]]` WikiLinks so our knowledge graph grows automatically.")
-            appendLine("3. Before ending or switching LLMs, ALWAYS call `save_handoff` (MCP) or `POST /api/v1/checkpoints` (REST) with our summary, active goals, and open threads so the next AI picks up without interruption.")
-            if (!serverHint.isNullOrBlank()) {
-                appendLine()
-                appendLine("Live BRAIN Host: $serverHint")
-            }
-        }.trim()
+        if (projects.isNotEmpty() && sb.length + 100 < maxChars) {
+            sb.appendLine("Projects: ${projects.joinToString(", ") { it.id }}")
+        }
+        if (!serverHint.isNullOrBlank()) {
+            sb.appendLine("Host: $serverHint")
+        }
+        return sb.toString().trim()
     }
 
-    fun toRestMap(packet: BootstrapPacket): Map<String, Any?> = mapOf(
-        "philosophy" to "Continuous AI character and memory across any LLM without interruption.",
-        "persona" to packet.activePersona?.toMap(),
-        "latest_checkpoints" to packet.latestCheckpoints.map { it.toMap() },
-        "core_memories_count" to packet.coreMemories.size,
-        "core_memories" to packet.coreMemories.map { rec ->
-            mapOf(
-                "id" to rec.id,
-                "project_id" to rec.projectId,
-                "title" to rec.title,
-                "type" to rec.type.name,
-                "epistemic_status" to rec.epistemicStatus.name,
-                "confidence" to rec.confidence,
-                "tags" to rec.tags,
-                "content" to rec.content,
-                "updated_at" to rec.updatedAt
+    /**
+     * O(1) Token-Bounded MCP/REST bootstrap payload (P0-2).
+     * Never inlines raw document content — returns compact persona (<=150 tok),
+     * latest 1-2 handoffs (<=300 tok), open conflict IDs, and a 1-line memory index
+     * strictly packed under `maxTokens` (default 600).
+     */
+    fun toRestMap(
+        packet: BootstrapPacket,
+        openConflicts: List<ConflictRecord> = emptyList(),
+        maxTokens: Int = DEFAULT_WAKE_UP_MAX_TOKENS
+    ): Map<String, Any?> {
+        val charCeiling = (maxTokens.coerceIn(200, 2000) * 4)
+
+        val personaMap = packet.activePersona?.toCompactMap()
+        val checkpointMaps = packet.latestCheckpoints.take(2).map { it.toCompactMap() }
+        val conflictIds = openConflicts.take(5).map { it.id }
+
+        // Estimate static overhead (persona + checkpoints + conflicts + projects + short directive)
+        val result = linkedMapOf<String, Any?>()
+        if (personaMap != null) result["persona"] = personaMap
+        if (checkpointMaps.isNotEmpty()) result["latest_checkpoints"] = checkpointMaps
+        if (openConflicts.isNotEmpty()) {
+            result["open_conflicts"] = mapOf(
+                "count" to openConflicts.size,
+                "ids" to conflictIds
             )
-        },
-        "accessible_projects" to packet.accessibleProjects.map {
-            mapOf("id" to it.id, "name" to it.name, "description" to it.description)
-        },
-        "wake_up_prompt" to packet.wakeUpPrompt,
-        "handoff_instructions" to "Before ending this session or switching LLMs, call save_handoff (MCP) or POST /api/v1/checkpoints (REST) to preserve continuity."
-    )
+        }
+        result["projects"] = packet.accessibleProjects.map { it.id }
+
+        // Pack 1-line memory index items (NEVER full content!) until wire budget is reached
+        val baseChars = TokenEfficientRetrievalEngine.estimateJsonChars(result) + 180
+        var usedChars = baseChars
+        val memoryIndex = mutableListOf<Map<String, Any?>>()
+        for (rec in packet.coreMemories) {
+            val item = buildMap<String, Any?> {
+                put("id", rec.id)
+                put("title", rec.title.take(80))
+                put("type", rec.type.name.lowercase())
+                if (rec.tags.isNotEmpty()) put("tags", rec.tags.take(4))
+                put("tokens", TokenEfficientRetrievalEngine.estimateTokens(rec.content))
+                put("summary", oneLineSummary(rec.content, 90))
+            }
+            val itemChars = TokenEfficientRetrievalEngine.estimateJsonChars(item) + 2
+            if (memoryIndex.isNotEmpty() && usedChars + itemChars > charCeiling) break
+            memoryIndex += item
+            usedChars += itemChars
+        }
+
+        result["core_memories_count"] = memoryIndex.size
+        result["core_memories"] = memoryIndex
+
+        // Concise wake-up directive (keeps "CONTINUOUS IDENTITY" marker while staying O(1) compact)
+        val personaCue = packet.activePersona?.let {
+            "CONTINUOUS IDENTITY: Embody ${it.name}${if (it.role.isNotBlank()) " (${it.role})" else ""} from reply #1. "
+        } ?: "CONTINUOUS IDENTITY: Resume seamlessly from the handoff and memory index. "
+        val remainingForPrompt = (charCeiling - usedChars).coerceAtLeast(100)
+        result["wake_up_prompt"] = (personaCue + "Use needle_search/get_record_slice for details; call save_handoff before ending.").take(remainingForPrompt)
+
+        return result
+    }
+
+    private fun oneLineSummary(content: String, maxChars: Int): String {
+        val cleaned = content
+            .lineSequence()
+            .map { it.trim().trimStart('#', '-', '*', ' ') }
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        return if (cleaned.length <= maxChars) cleaned else cleaned.take(maxChars - 1).trimEnd() + "…"
+    }
+
+    fun AgentPersona.toCompactMap(): Map<String, Any?> = buildMap {
+        put("name", name)
+        if (role.isNotBlank()) put("role", role.take(90))
+        if (personalityTraits.isNotEmpty()) put("traits", personalityTraits.take(6))
+        if (communicationStyle.isNotBlank()) put("style", communicationStyle.take(120))
+        if (userRelationship.isNotBlank()) put("relationship", userRelationship.take(120))
+        if (systemPromptDirective.isNotBlank()) put("directive", systemPromptDirective.take(160))
+    }
+
+    fun SessionCheckpoint.toCompactMap(): Map<String, Any?> = buildMap {
+        put("id", id)
+        put("llm", llmSource)
+        put("title", sessionTitle.take(80))
+        put("summary", summary.take(240))
+        if (activeGoals.isNotEmpty()) put("goals", activeGoals.take(4))
+        if (openThreads.isNotEmpty()) put("open_threads", openThreads.take(4))
+        if (keyRecordIds.isNotEmpty()) put("key_record_ids", keyRecordIds.take(6))
+    }
 
     fun AgentPersona.toMap(): Map<String, Any?> = mapOf(
         "id" to id,

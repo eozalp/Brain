@@ -55,6 +55,7 @@ class McpStreamableHttpServer(
     private val activeSseStreams = AtomicInteger(0)
     private val handledRequests = AtomicLong(0)
     private val activeMcpSessions = ConcurrentHashMap<String, String>() // sessionId -> profileId
+    private val terminatedMcpSessions = ConcurrentHashMap.newKeySet<String>()
     private val openSseSockets = ConcurrentHashMap.newKeySet<Socket>()
 
     @Volatile
@@ -128,6 +129,7 @@ class McpStreamableHttpServer(
         openSseSockets.forEach { runCatching { it.close() } }
         openSseSockets.clear()
         activeMcpSessions.clear()
+        terminatedMcpSessions.clear()
         runCatching { serverSocket?.close() }
         serverSocket = null
         _state.update {
@@ -194,19 +196,76 @@ class McpStreamableHttpServer(
                 }
 
                 request.method == "POST" && path == "/mcp" -> {
+                    val incomingSessionId = request.headers["mcp-session-id"]?.trim()?.takeIf { it.isNotBlank() }
+                    val isInitializeBody = jsonRpcHandler.isInitializeRequest(request.body)
+
+                    // MCP 2025-03-26 session validation: reject unknown or terminated Mcp-Session-Id with HTTP 404
+                    if (incomingSessionId != null && !isInitializeBody) {
+                        if (incomingSessionId in terminatedMcpSessions || !activeMcpSessions.containsKey(incomingSessionId)) {
+                            writeHttpResponse(
+                                output = output,
+                                status = 404,
+                                reason = "Not Found",
+                                body = mapAdapter.toJson(
+                                    mapOf(
+                                        "jsonrpc" to "2.0",
+                                        "id" to null,
+                                        "error" to mapOf(
+                                            "code" to -32004,
+                                            "message" to "MCP session '$incomingSessionId' not found or terminated. Re-initialize via POST /mcp."
+                                        )
+                                    )
+                                ),
+                                extraHeaders = mapOf("MCP-Protocol-Version" to McpToolRegistry.MCP_PROTOCOL_VERSION)
+                            )
+                            return
+                        }
+                    }
+
                     val result = jsonRpcHandler.handleRequest(
                         rawBody = request.body,
                         bearerToken = bearerToken,
                         clientIp = clientIp
                     )
-                    val sessionId = request.headers["mcp-session-id"]?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
-                    if (result.httpStatus in 200..299) {
-                        activeMcpSessions.putIfAbsent(sessionId, clientIp)
+
+                    // Enforce session ownership if a session was provided by a different profile
+                    if (incomingSessionId != null && !isInitializeBody && result.authenticatedProfileId != null) {
+                        val owner = activeMcpSessions[incomingSessionId]
+                        if (owner != null && owner != result.authenticatedProfileId) {
+                            writeHttpResponse(
+                                output = output,
+                                status = 404,
+                                reason = "Not Found",
+                                body = mapAdapter.toJson(
+                                    mapOf(
+                                        "jsonrpc" to "2.0",
+                                        "id" to null,
+                                        "error" to mapOf(
+                                            "code" to -32004,
+                                            "message" to "MCP session '$incomingSessionId' not found."
+                                        )
+                                    )
+                                ),
+                                extraHeaders = mapOf("MCP-Protocol-Version" to McpToolRegistry.MCP_PROTOCOL_VERSION)
+                            )
+                            return
+                        }
                     }
-                    val extraHeaders = mapOf(
-                        "MCP-Protocol-Version" to McpToolRegistry.MCP_PROTOCOL_VERSION,
-                        "Mcp-Session-Id" to sessionId
-                    )
+
+                    val responseSessionId = when {
+                        result.isInitialize && result.httpStatus in 200..299 -> {
+                            val minted = UUID.randomUUID().toString()
+                            terminatedMcpSessions.remove(minted)
+                            activeMcpSessions[minted] = result.authenticatedProfileId ?: clientIp
+                            minted
+                        }
+                        incomingSessionId != null -> incomingSessionId
+                        else -> null
+                    }
+                    val extraHeaders = buildMap {
+                        put("MCP-Protocol-Version", McpToolRegistry.MCP_PROTOCOL_VERSION)
+                        if (responseSessionId != null) put("Mcp-Session-Id", responseSessionId)
+                    }
                     if (result.isNotificationAck) {
                         writeHttpResponse(output, 202, "Accepted", "", extraHeaders = extraHeaders)
                     } else {
@@ -233,7 +292,18 @@ class McpStreamableHttpServer(
                         return
                     }
                     val profile = (auth as AuthDecision.Allowed).profile
-                    val sessionId = request.headers["mcp-session-id"]?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+                    val incomingSessionId = request.headers["mcp-session-id"]?.trim()?.takeIf { it.isNotBlank() }
+                    if (incomingSessionId != null && incomingSessionId in terminatedMcpSessions) {
+                        writeHttpResponse(
+                            output = output,
+                            status = 404,
+                            reason = "Not Found",
+                            body = mapAdapter.toJson(mapOf("error" to "MCP session '$incomingSessionId' was terminated")),
+                            extraHeaders = mapOf("MCP-Protocol-Version" to McpToolRegistry.MCP_PROTOCOL_VERSION)
+                        )
+                        return
+                    }
+                    val sessionId = incomingSessionId ?: UUID.randomUUID().toString()
                     activeMcpSessions[sessionId] = profile.id
                     streamSseEvents(
                         client = client,
@@ -260,10 +330,21 @@ class McpStreamableHttpServer(
                         )
                         return
                     }
-                    val sessionId = request.headers["mcp-session-id"].orEmpty()
-                    if (sessionId.isNotBlank()) {
-                        activeMcpSessions.remove(sessionId)
+                    val profile = (auth as AuthDecision.Allowed).profile
+                    val sessionId = request.headers["mcp-session-id"]?.trim().orEmpty()
+                    val owner = if (sessionId.isNotBlank()) activeMcpSessions[sessionId] else null
+                    if (sessionId.isBlank() || owner == null || (owner != profile.id && owner != clientIp)) {
+                        writeHttpResponse(
+                            output = output,
+                            status = 404,
+                            reason = "Not Found",
+                            body = mapAdapter.toJson(mapOf("error" to "MCP session not found or already terminated", "session_id" to sessionId)),
+                            extraHeaders = mapOf("MCP-Protocol-Version" to McpToolRegistry.MCP_PROTOCOL_VERSION)
+                        )
+                        return
                     }
+                    activeMcpSessions.remove(sessionId)
+                    terminatedMcpSessions.add(sessionId)
                     writeHttpResponse(
                         output = output,
                         status = 200,

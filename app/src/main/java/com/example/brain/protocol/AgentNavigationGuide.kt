@@ -106,30 +106,19 @@ object AgentNavigationGuide {
     ): String {
         val visibleProjects = store.getAllProjects()
             .filter { profile.scope.allowedProjects.isEmpty() || it.id in profile.scope.allowedProjects }
-            .joinToString(", ") { "${it.id} (${it.name})" }
+            .joinToString(",") { it.id }
             .ifBlank { "default" }
-        val allowedTools = McpToolRegistry.toolsVisibleFor(profile).mapNotNull { it["name"]?.toString() }
         val scopedPersona = store.getAllPersonas()
             .filter { profile.scope.allowedProjects.isEmpty() || it.projectId in profile.scope.allowedProjects }
             .firstOrNull { it.isActive }
+        val personaLine = if (scopedPersona != null) " | Character: ${scopedPersona.name}" else ""
 
         return buildString {
-            appendLine("Welcome to BRAIN — Portable AI Character & Cross-LLM Memory Infrastructure.")
-            appendLine("Agent Profile: ${profile.agentName} [${profile.preset.label}]")
-            if (scopedPersona != null) {
-                appendLine("Active Companion Character: ${scopedPersona.name} — ${scopedPersona.role}")
-            }
-            appendLine("Permitted Projects: $visibleProjects")
-            appendLine("Scope Summary: ${profile.scope.summary()}")
-            appendLine("Authorized MCP Tools (${allowedTools.size}): ${allowedTools.joinToString(", ")}")
-            appendLine()
-            appendLine("Zero-Amnesia & Token-Saving First-Contact Protocol:")
-            appendLine("1. WAKE UP IMMEDIATELY: Call `wake_up` (or read `brain://identity/bootstrap` / prompt `wake_up_as_companion`) to embody your persistent character, restore our shared memories, and load our latest cross-LLM session checkpoint.")
-            appendLine("2. SAVE TOKENS (NEEDLE-IN-HAYSTACK): Read `brain://navigation/guide` or prefer `needle_search(query, detail='snippet' or 'index', max_tokens=600)` to scan cheaply and extract ONLY matching atomic excerpts with line numbers.")
-            appendLine("3. SURGICAL DRILL-DOWN: Call `get_record_slice(id, mode='outline'|'section'|'lines')` to pull only one section, or `batch_get_records(ids, detail='snippet')` to fetch multiple records in a single round-trip.")
-            appendLine("4. Embed [[Record Title]] WikiLinks in Markdown or call `link_entities` / `extract_memories` to grow our knowledge graph.")
-            appendLine("5. BEFORE ENDING OR SWITCHING LLMs: Call `save_handoff` with a concise summary, active_goals, and open_threads so the next LLM picks up our journey without interruption.")
-            appendLine("6. Stay within your granted scope and permissions; edits append immutable versions and flag conflicts.")
+            appendLine("BRAIN v2 | Agent: ${profile.agentName}$personaLine | Projects: $visibleProjects")
+            appendLine("1. Call `wake_up` first (O(1) bounded persona, handoff & memory index).")
+            appendLine("2. Search via `needle_search(query, detail='snippet'|'index', max_tokens=600)`; drill down via `get_record_slice`.")
+            appendLine("3. Write with `remember(type, supersedes_id)` & `[[WikiLinks]]`; call `save_handoff` before ending.")
+            append("Skip `brain://navigation/guide` unless troubleshooting.")
         }.trim()
     }
 

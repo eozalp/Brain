@@ -26,6 +26,7 @@ import com.example.brain.core.model.HybridSearchResult
 import com.example.brain.core.model.KnowledgeAttachment
 import com.example.brain.core.model.KnowledgeRecord
 import com.example.brain.core.model.KnowledgeType
+import com.example.brain.core.model.NetworkDiagnosticsInfo
 import com.example.brain.core.model.NetworkMethod
 import com.example.brain.core.model.PendingApproval
 import com.example.brain.core.model.Permission
@@ -33,10 +34,13 @@ import com.example.brain.core.model.PermissionPreset
 import com.example.brain.core.model.ProfileStatus
 import com.example.brain.core.model.Project
 import com.example.brain.core.model.ScopeRestriction
+import com.example.brain.core.model.ServerConfig
 import com.example.brain.core.model.SessionCheckpoint
 import com.example.brain.intelligence.HybridRetrievalEngine
 import com.example.brain.intelligence.LocalNgramEmbeddingProvider
 import com.example.brain.intelligence.MemoryIntelligenceEngine
+import com.example.brain.protocol.ClientConnectionKitGenerator
+import com.example.brain.protocol.LlmClientTarget
 import com.example.brain.protocol.McpJsonRpcHandler
 import com.example.brain.protocol.McpStreamableHttpServer
 import com.example.brain.protocol.QrCodeGenerator
@@ -1306,9 +1310,9 @@ class BrainSecurityAndMcpTest {
         assertFalse("Index mode must not dump full boilerplate body", idxBody.contains("Routine operational boilerplate"))
         assertFalse("Scope isolation must hide secret-finance doc", idxBody.contains("Confidential Payroll Override"))
 
-        // 2. SNIPPET needle extraction under strict token budget
+        // 2. SNIPPET needle extraction under strict token budget (with include_stats=true to verify telemetry)
         val (snipCode, snipBody) = postMcp(
-            """{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"needle_search","arguments":{"query":"quantum-flux-7741","detail":"snippet","max_tokens":260,"compact":true}}}""",
+            """{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"needle_search","arguments":{"query":"quantum-flux-7741","detail":"snippet","max_tokens":260,"compact":true,"include_stats":true}}}""",
             token = alphaAgent.oneTimePlaintextToken
         )
         assertEquals(200, snipCode)
@@ -1626,6 +1630,420 @@ class BrainSecurityAndMcpTest {
         )
         assertEquals(403, delCode)
     }
+
+    @Test
+    fun multiLlmConnectionKitsGenerateValidConfigsAndKeepQrCredentialFree() {
+        val config = ServerConfig(
+            port = 8765,
+            publicProxyBaseUrl = "https://brain.example.trycloudflare.com/"
+        )
+        val diag = NetworkDiagnosticsInfo(
+            loopbackAddress = "127.0.0.1",
+            lanAddresses = listOf("192.168.1.44"),
+            tailscaleAddress = "100.88.12.9",
+            tailscaleDetected = true,
+            vpnActive = true,
+            vpnConflictWarning = null,
+            batteryOptimizationIgnored = true
+        )
+
+        // 1. Route resolution works cleanly across Cloudflare Public HTTPS, Tailscale, and LAN
+        val publicBundle = ClientConnectionKitGenerator.resolveEndpointBundle(NetworkMethod.PUBLIC_HTTPS, diag, config)
+        assertTrue(publicBundle.isConfigured)
+        assertEquals("https://brain.example.trycloudflare.com/mcp", publicBundle.mcpEndpoint)
+        assertEquals("https://brain.example.trycloudflare.com/api/v1", publicBundle.restBaseUrl)
+
+        val tailscaleBundle = ClientConnectionKitGenerator.resolveEndpointBundle(NetworkMethod.TAILSCALE, diag, config)
+        assertTrue(tailscaleBundle.isConfigured)
+        assertEquals("http://100.88.12.9:8765/mcp", tailscaleBundle.mcpEndpoint)
+
+        val lanBundle = ClientConnectionKitGenerator.resolveEndpointBundle(NetworkMethod.LOCAL_NETWORK, diag, config)
+        assertTrue(lanBundle.isConfigured)
+        assertEquals("http://192.168.1.44:8765/api/v1", lanBundle.restBaseUrl)
+
+        // 2. Protocol filtering shows only compatible client kits
+        val mcpOnlyTargets = ClientConnectionKitGenerator.availableTargets(AccessProtocol.MCP_STREAMABLE_HTTP)
+        assertTrue(LlmClientTarget.CLAUDE_DESKTOP in mcpOnlyTargets)
+        assertTrue(LlmClientTarget.CURSOR in mcpOnlyTargets)
+        assertTrue(LlmClientTarget.OPENCODE in mcpOnlyTargets)
+        assertTrue(LlmClientTarget.GEMINI_CLI in mcpOnlyTargets)
+        assertFalse(LlmClientTarget.CHATGPT_ACTIONS in mcpOnlyTargets)
+
+        val restOnlyTargets = ClientConnectionKitGenerator.availableTargets(AccessProtocol.REST_API)
+        assertTrue(LlmClientTarget.CHATGPT_ACTIONS in restOnlyTargets)
+        assertTrue(LlmClientTarget.REST_CURL in restOnlyTargets)
+        assertFalse(LlmClientTarget.CURSOR in restOnlyTargets)
+
+        val bothTargets = ClientConnectionKitGenerator.availableTargets(AccessProtocol.BOTH)
+        assertEquals(LlmClientTarget.entries.size, bothTargets.size)
+
+        // 3. Generate every client kit with a real-shaped one-time token and verify contents + QR zero-trust invariant
+        val liveToken = "brn_live_9999999999abcdef1234567890"
+        val kits = LlmClientTarget.entries.associateWith { target ->
+            ClientConnectionKitGenerator.buildKit(
+                target = target,
+                mcpEndpoint = publicBundle.mcpEndpoint,
+                restBaseUrl = publicBundle.restBaseUrl,
+                apiKeyOrPlaceholder = liveToken,
+                agentName = "Nova Companion",
+                allowedProtocol = AccessProtocol.BOTH
+            )
+        }
+
+        // Verify client-specific structures
+        assertTrue(kits[LlmClientTarget.CLAUDE_DESKTOP]!!.configSnippet.contains("mcp-remote"))
+        assertTrue(kits[LlmClientTarget.CLAUDE_DESKTOP]!!.configSnippet.contains("Authorization: Bearer $liveToken"))
+        assertTrue(kits[LlmClientTarget.CLAUDE_CODE]!!.configSnippet.contains("claude mcp add --transport http"))
+        assertTrue(kits[LlmClientTarget.CURSOR]!!.configSnippet.contains("\"url\": \"${publicBundle.mcpEndpoint}\""))
+        assertTrue(kits[LlmClientTarget.OPENCODE]!!.configSnippet.contains("\"type\": \"remote\""))
+        assertTrue(kits[LlmClientTarget.GEMINI_CLI]!!.configSnippet.contains("\"httpUrl\": \"${publicBundle.mcpEndpoint}\""))
+        assertTrue(kits[LlmClientTarget.CHATGPT_ACTIONS]!!.configSnippet.contains("${publicBundle.restBaseUrl}/openapi.json"))
+        assertTrue(kits[LlmClientTarget.CHATGPT_ACTIONS]!!.configSnippet.contains("X-API-Key"))
+        assertTrue(kits[LlmClientTarget.REST_CURL]!!.configSnippet.contains("/search/needle"))
+        assertTrue(kits[LlmClientTarget.WAKE_UP_PROMPT]!!.configSnippet.contains("needle_search"))
+
+        // Zero-trust invariant: EVERY kit's QR payload must be strictly credential-free & valid for QrCodeGenerator
+        kits.values.forEach { kit ->
+            assertFalse("QR payload for ${kit.target} must NEVER contain brn_live_ token", kit.qrSafeUrl.contains("brn_live_"))
+            val matrix = QrCodeGenerator.encodeSafeEndpoint(kit.qrSafeUrl)
+            assertTrue("QR matrix for ${kit.target} should be non-empty", matrix.size >= 21)
+        }
+    }
+
+    @Test
+    fun audit360P0P1P2TokenEfficiencySecurityAndSpecComplianceWork() = runBlocking {
+        val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+        val mapType = Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
+        val mapAdapter = moshi.adapter<Map<String, Any?>>(mapType)
+
+        fun extractToolText(rpcBody: String): String {
+            val root = mapAdapter.fromJson(rpcBody) ?: error("Invalid JSON: $rpcBody")
+            @Suppress("UNCHECKED_CAST")
+            val result = root["result"] as? Map<String, Any?> ?: error("Missing result in: $rpcBody")
+            @Suppress("UNCHECKED_CAST")
+            val content = result["content"] as? List<Map<String, Any?>> ?: error("Missing content in: $rpcBody")
+            return content.first()["text"] as String
+        }
+
+        val devAgent = store.createAccessProfile(
+            agentName = "Audit Dev Agent",
+            preset = PermissionPreset.DEVELOPMENT_AGENT,
+            networkMethod = NetworkMethod.LOCAL_NETWORK,
+            permissions = PermissionPreset.DEVELOPMENT_AGENT.defaultPermissions + Permission.BACKUP,
+            scope = ScopeRestriction(allowedProjects = setOf("default")),
+            limits = AccessLimits(allowedCidrs = listOf("127.0.0.1/32"), maxRetrievalItems = 25),
+            expiresAt = null,
+            allowedProtocol = AccessProtocol.MCP_STREAMABLE_HTTP
+        )
+        val adminAgent = store.createAccessProfile(
+            agentName = "Audit Admin",
+            preset = PermissionPreset.FULL_ACCESS,
+            networkMethod = NetworkMethod.LOCAL_NETWORK,
+            permissions = PermissionPreset.FULL_ACCESS.defaultPermissions,
+            scope = ScopeRestriction(allowedProjects = emptySet()),
+            limits = AccessLimits(allowedCidrs = listOf("127.0.0.1/32")),
+            expiresAt = null,
+            allowedProtocol = AccessProtocol.MCP_STREAMABLE_HTTP
+        )
+        val token = devAgent.oneTimePlaintextToken
+
+        // === P0-1 & P1-2: Initialize integer ID, tiny instructions (<600 chars), session minting, lean tools/list (<1500 tok) ===
+        val initReq = Request.Builder()
+            .url(endpointUrl)
+            .header("Authorization", "Bearer $token")
+            .post("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}""".toRequestBody(jsonMedia))
+            .build()
+        val (initCode, initBody, sessionId) = http.newCall(initReq).execute().use { resp ->
+            Triple(resp.code, resp.body?.string().orEmpty(), resp.header("Mcp-Session-Id"))
+        }
+        assertEquals(200, initCode)
+        assertNotNull("initialize must mint Mcp-Session-Id", sessionId)
+        assertTrue("JSON-RPC id must serialize as integer 1, not 1.0: $initBody", initBody.contains("\"id\":1,") || initBody.contains("\"id\":1}"))
+        assertFalse("JSON-RPC id must NEVER serialize as 1.0", initBody.contains("\"id\":1.0"))
+
+        val initMap = mapAdapter.fromJson(initBody)!!
+        @Suppress("UNCHECKED_CAST")
+        val initInstructions = (initMap["result"] as Map<String, Any?>)["instructions"] as String
+        assertTrue("initialize.instructions must be < 600 chars, was ${initInstructions.length}", initInstructions.length < 600)
+
+        val (toolsCode, toolsBody) = postMcp("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""", token)
+        assertEquals(200, toolsCode)
+        val totalFixedTokens = (toolsBody.length + initInstructions.length) / 4
+        assertTrue("P0-1: Default tools/list + instructions must be < 1500 tokens, was $totalFixedTokens tok (tools=${toolsBody.length} chars)", totalFixedTokens < 1500)
+        assertFalse("Default dev profile should hide admin backup tool in tools/list", toolsBody.contains("\"name\":\"backup\""))
+
+        val (adminToolsCode, adminToolsBody) = postMcp("""{"jsonrpc":"2.0","id":3,"method":"tools/list"}""", adminAgent.oneTimePlaintextToken)
+        assertEquals(200, adminToolsCode)
+        assertTrue("FULL_ADMIN profile must expose full tool catalog including backup", adminToolsBody.contains("\"name\":\"backup\""))
+
+        // === P0-2: O(1) Token-Bounded wake_up even with 40 large records ===
+        val bigFiller = "Long architectural specification paragraph describing internal pipelines and telemetry metrics. ".repeat(8)
+        repeat(40) { i ->
+            store.saveKnowledgeRecord(
+                projectId = "default",
+                folder = "/specs",
+                category = "spec",
+                title = "System Spec #$i",
+                content = "# Spec $i\n\n## Details\n$bigFiller\nUNIQUE_MARKER_NEVER_INLINE_$i",
+                type = KnowledgeType.DOCUMENT,
+                epistemicStatus = EpistemicStatus.VERIFIED_FACT,
+                source = "audit",
+                originatingAgent = "local",
+                confidence = 0.9f,
+                tags = listOf("spec")
+            )
+        }
+        val (wakeCode, wakeBody) = postMcp(
+            """{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wake_up","arguments":{"max_tokens":600}}}""",
+            token
+        )
+        assertEquals(200, wakeCode)
+        val wakeText = extractToolText(wakeBody)
+        val wakeTokens = wakeText.length / 4
+        assertTrue("P0-2: wake_up must stay <= 800 tokens even with 40 large records, was $wakeTokens tok (${wakeText.length} chars)", wakeTokens <= 800)
+        assertFalse("P0-2: wake_up must NEVER inline raw full document bodies", wakeText.contains("UNIQUE_MARKER_NEVER_INLINE_"))
+
+        // === P0-3 & P0-4: Seed technical docs, verify wire-level max_tokens (50, 150, 400) & zero false positives ===
+        val (targetRec, _) = store.saveKnowledgeRecord(
+            projectId = "default",
+            folder = "/architecture",
+            category = "architecture",
+            title = "Gateway Encryption Architecture",
+            content = "# Gateway Encryption\n\n## Key Rotation\nRotate AES-256-GCM keys via Android Keystore using cipher-token-9981 every 30 days.\n\n## Rate Limits\nApply token bucket limiter per API key.\n\n## Linked Docs\nSee [[TLS Certificate Guide]].",
+            type = KnowledgeType.DOCUMENT,
+            epistemicStatus = EpistemicStatus.VERIFIED_FACT,
+            source = "audit",
+            originatingAgent = "local",
+            confidence = 0.95f,
+            tags = listOf("security", "encryption")
+        )
+        val (linkedRec, _) = store.saveKnowledgeRecord(
+            projectId = "default",
+            folder = "/architecture",
+            category = "architecture",
+            title = "TLS Certificate Guide",
+            content = "# TLS Certificates\nUse mutual TLS for Cloudflare origin connections.",
+            type = KnowledgeType.DOCUMENT,
+            epistemicStatus = EpistemicStatus.VERIFIED_FACT,
+            source = "audit",
+            originatingAgent = "local",
+            confidence = 0.9f,
+            tags = listOf("tls")
+        )
+        store.linkEntities(targetRec.id, linkedRec.id, "mentions", 1f, "wikilink", "local")
+
+        // Verify strict wire-level max_tokens across {50, 150, 400} + stripped telemetry + no echoed 5000-char query
+        for (budget in listOf(50, 150, 400)) {
+            val (sCode, sBody) = postMcp(
+                """{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"needle_search","arguments":{"query":"cipher-token-9981 encryption rotation","detail":"snippet","max_tokens":$budget}}}""",
+                token
+            )
+            assertEquals(200, sCode)
+            val toolText = extractToolText(sBody)
+            val actualTokens = toolText.length / 4.0
+            assertTrue(
+                "P0-3: needle_search(max_tokens=$budget) exceeded 1.1x wire ceiling: actual=$actualTokens tok (${toolText.length} chars) -> $toolText",
+                actualTokens <= budget * 1.1
+            )
+            assertFalse("P0-3: Telemetry fields must be omitted by default", toolText.contains("tokens_saved"))
+            assertFalse("P0-3: semantic_used must be omitted by default", toolText.contains("semantic_used"))
+        }
+
+        val longQuery = "cipher-token-9981 " + "padding ".repeat(600)
+        val (longCode, longBody) = postMcp(
+            """{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"needle_search","arguments":{"query":"$longQuery","detail":"snippet","max_tokens":150}}}""",
+            token
+        )
+        assertEquals(200, longCode)
+        assertTrue("P0-3: Huge 5000-char query must NOT be echoed back", extractToolText(longBody).length <= 660)
+
+        // P0-4: Irrelevant query, empty, whitespace, and SQL gibberish MUST return 0 results
+        for (noiseQuery in listOf(
+            "recipes for chocolate sourdough banana bread",
+            "",
+            "    ",
+            "'; DROP TABLE records; --"
+        )) {
+            val escaped = noiseQuery.replace("\"", "\\\"")
+            val (nCode, nBody) = postMcp(
+                """{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"needle_search","arguments":{"query":"$escaped","detail":"snippet","max_tokens":200}}}""",
+                token
+            )
+            assertEquals(200, nCode)
+            val txt = extractToolText(nBody)
+            assertTrue("P0-4: Noise query '$noiseQuery' must return empty results, got: $txt", txt.contains("\"results\":[]"))
+        }
+
+        // P0-4: Exact marker & single-char typo still rank targetRec #1 cleanly
+        val (typoCode, typoBody) = postMcp(
+            """{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"needle_search","arguments":{"query":"encrypton rotaton keystoe","detail":"index","max_tokens":300}}}""",
+            token
+        )
+        assertEquals(200, typoCode)
+        assertTrue("P0-4: Typo-tolerant query should still find Gateway Encryption Architecture", extractToolText(typoBody).contains(targetRec.id))
+
+        // === P0-5: resources/read project-scope isolation + static resources/list + resources/templates/list ===
+        val (resListCode, resListBody) = postMcp("""{"jsonrpc":"2.0","id":14,"method":"resources/list"}""", token)
+        assertEquals(200, resListCode)
+        assertFalse("P0-5: resources/list must NOT enumerate per-record UUIDs", resListBody.contains(targetRec.id))
+        assertTrue(resListBody.contains("brain://identity/bootstrap"))
+
+        val (tplCode, tplBody) = postMcp("""{"jsonrpc":"2.0","id":15,"method":"resources/templates/list"}""", token)
+        assertEquals(200, tplCode)
+        assertTrue("P0-5: resources/templates/list must advertise brain://{project_id}/{record_id}", tplBody.contains("brain://{project_id}/{record_id}"))
+
+        // Attempting to read a valid 'default' record via an unauthorized project prefix MUST return 403!
+        val (badProjReadCode, _) = postMcp(
+            """{"jsonrpc":"2.0","id":16,"method":"resources/read","params":{"uri":"brain://secret_other_project/${targetRec.id}"}}""",
+            token
+        )
+        assertEquals("P0-5 Security: resources/read with unauthorized project URI must return 403", 403, badProjReadCode)
+
+        val (goodReadCode, goodReadBody) = postMcp(
+            """{"jsonrpc":"2.0","id":17,"method":"resources/read","params":{"uri":"brain://default/${targetRec.id}"}}""",
+            token
+        )
+        assertEquals(200, goodReadCode)
+        assertTrue(goodReadBody.contains("cipher-token-9981"))
+
+        // === P1-1: Actionable detect_conflicts + resolve_conflict ===
+        val (c1Code, c1Body) = postMcp(
+            """{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"remember","arguments":{"title":"Cache TTL Policy","content":"Always enable Redis cache with TTL 300 seconds for sessions.","type":"decision","project_id":"default"}}}""",
+            token
+        )
+        assertEquals(200, c1Code)
+        val recAId = mapAdapter.fromJson(extractToolText(c1Body))!!["record_id"] as String
+
+        val (c2Code, c2Body) = postMcp(
+            """{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"remember","arguments":{"title":"Cache TTL Policy","content":"Never enable Redis cache for sessions; disable Redis cache completely.","type":"decision","project_id":"default"}}}""",
+            token
+        )
+        assertEquals(200, c2Code)
+        val recBId = mapAdapter.fromJson(extractToolText(c2Body))!!["record_id"] as String
+
+        val (detCode, detBody) = postMcp(
+            """{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"detect_conflicts","arguments":{}}}""",
+            token
+        )
+        assertEquals(200, detCode)
+        val detMap = mapAdapter.fromJson(extractToolText(detBody))!!
+        @Suppress("UNCHECKED_CAST")
+        val conflictList = detMap["conflicts"] as List<Map<String, Any?>>
+        assertTrue("P1-1: detect_conflicts must return actionable conflict pairs", conflictList.isNotEmpty())
+        val firstConflict = conflictList.first()
+        val conflictId = firstConflict["conflict_id"] as String
+        assertTrue(firstConflict["record_a_id"] != null && firstConflict["record_b_id"] != null)
+
+        val (resConfCode, resConfBody) = postMcp(
+            """{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"resolve_conflict","arguments":{"conflict_id":"$conflictId","winning_record_id":"$recBId","merged_content":"Redis cache is disabled for sessions by policy v2.","reason":"Security review approved v2"}}}""",
+            token
+        )
+        assertEquals(200, resConfCode)
+        val resConfText = extractToolText(resConfBody)
+        assertTrue(resConfText.contains("RESOLVED_KEEP_PRIMARY"))
+        assertTrue(resConfText.contains("\"superseded_record_id\":\"$recAId\""))
+        assertEquals(0, store.getOpenConflicts().size)
+
+        // === P1-2: Session termination (DELETE -> 404 on reuse & bogus session -> 404) + Validation error -> HTTP 200 isError=true ===
+        val (valErrCode, valErrBody) = postMcp(
+            """{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"extract_memories","arguments":{}}}""",
+            token
+        )
+        assertEquals("P1-2: Validation error must return HTTP 200 MCP tool error, NOT 500", 200, valErrCode)
+        assertTrue("P1-2: Validation error must set isError=true: $valErrBody", valErrBody.contains("\"isError\":true"))
+
+        // Bogus session ID must return 404
+        val bogusReq = Request.Builder()
+            .url(endpointUrl)
+            .header("Authorization", "Bearer $token")
+            .header("Mcp-Session-Id", "00000000-0000-0000-0000-000000000000")
+            .post("""{"jsonrpc":"2.0","id":23,"method":"ping"}""".toRequestBody(jsonMedia))
+            .build()
+        val bogusCode = http.newCall(bogusReq).execute().use { it.code }
+        assertEquals("P1-2: Unknown Mcp-Session-Id must return HTTP 404", 404, bogusCode)
+
+        // DELETE active session -> 200, then reusing it -> 404
+        val delReq = Request.Builder()
+            .url(endpointUrl)
+            .header("Authorization", "Bearer $token")
+            .header("Mcp-Session-Id", sessionId!!)
+            .delete()
+            .build()
+        val delCode = http.newCall(delReq).execute().use { it.code }
+        assertEquals(200, delCode)
+
+        val reuseReq = Request.Builder()
+            .url(endpointUrl)
+            .header("Authorization", "Bearer $token")
+            .header("Mcp-Session-Id", sessionId)
+            .post("""{"jsonrpc":"2.0","id":24,"method":"ping"}""".toRequestBody(jsonMedia))
+            .build()
+        val reuseCode = http.newCall(reuseReq).execute().use { it.code }
+        assertEquals("P1-2: Terminated Mcp-Session-Id must return HTTP 404 on subsequent requests", 404, reuseCode)
+
+        // === P1-3: get_record_slice missing heading returns found=false + available_headings; paginated export_knowledge ===
+        val (missSliceCode, missSliceBody) = postMcp(
+            """{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"get_record_slice","arguments":{"id":"${targetRec.id}","mode":"section","heading":"Nonexistent Section"}}}""",
+            token
+        )
+        assertEquals(200, missSliceCode)
+        val missSliceText = extractToolText(missSliceBody)
+        assertTrue("P1-3: Missing heading must return found=false", missSliceText.contains("\"found\":false"))
+        assertTrue("P1-3: Missing heading must list available_headings", missSliceText.contains("Key Rotation"))
+
+        val (expCode, expBody) = postMcp(
+            """{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"export_knowledge","arguments":{"limit":2,"cursor":0}}}""",
+            token
+        )
+        assertEquals(200, expCode)
+        val expText = extractToolText(expBody)
+        assertTrue(expText.contains("\"count\":2"))
+        assertTrue(expText.contains("\"next_cursor\":2"))
+        assertTrue(expText.contains("\"has_more\":true"))
+
+        // === P2-1: Graph-expanded retrieval (include_links=true) ===
+        val (linkSearchCode, linkSearchBody) = postMcp(
+            """{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"needle_search","arguments":{"query":"cipher-token-9981","detail":"snippet","max_tokens":400,"include_links":true}}}""",
+            token
+        )
+        assertEquals(200, linkSearchCode)
+        val linkSearchText = extractToolText(linkSearchBody)
+        assertTrue("P2-1: include_links=true must attach 1-hop WikiLink neighbors", linkSearchText.contains("TLS Certificate Guide"))
+
+        // === P2-2: Superseding demotes stale facts below newer record ===
+        val (oldMemCode, oldMemBody) = postMcp(
+            """{"jsonrpc":"2.0","id":28,"method":"tools/call","params":{"name":"remember","arguments":{"title":"Billing Provider Selection","content":"Billing provider alpha-pay-77 uses legacy v1 webhooks.","project_id":"default"}}}""",
+            token
+        )
+        assertEquals(200, oldMemCode)
+        val oldMemId = mapAdapter.fromJson(extractToolText(oldMemBody))!!["record_id"] as String
+
+        val (newMemCode, newMemBody) = postMcp(
+            """{"jsonrpc":"2.0","id":29,"method":"tools/call","params":{"name":"remember","arguments":{"title":"Billing Provider Selection","content":"Billing provider alpha-pay-77 now uses v2 signed webhooks.","project_id":"default","supersedes_id":"$oldMemId"}}}""",
+            token
+        )
+        assertEquals(200, newMemCode)
+        val newMemId = mapAdapter.fromJson(extractToolText(newMemBody))!!["record_id"] as String
+
+        val (supSearchCode, supSearchBody) = postMcp(
+            """{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"needle_search","arguments":{"query":"alpha-pay-77 webhooks","detail":"index","max_tokens":300}}}""",
+            token
+        )
+        assertEquals(200, supSearchCode)
+        val supMap = mapAdapter.fromJson(extractToolText(supSearchBody))!!
+        @Suppress("UNCHECKED_CAST")
+        val supResults = supMap["results"] as List<Map<String, Any?>>
+        assertTrue("P2-2: Newer superseding record must rank #1 ahead of superseded record", supResults.first()["id"] == newMemId)
+
+        // === P2-3: Structured Handoff Diffing auto-attaches recently written record IDs ===
+        val (handoffCode, handoffBody) = postMcp(
+            """{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"save_handoff","arguments":{"session_title":"Audit Wrap","summary":"Completed audit fixes"}}}""",
+            token
+        )
+        assertEquals(200, handoffCode)
+        val handoffText = extractToolText(handoffBody)
+        assertTrue("P2-3: save_handoff must auto-attach recently mutated record IDs", handoffText.contains(newMemId))
+    }
 }
 
 private class InMemoryBrainStore(
@@ -1861,6 +2279,13 @@ private class InMemoryBrainStore(
         logs.filter { it.profileId == profileId }.takeLast(limit)
 
     override suspend fun getOpenConflicts(): List<ConflictRecord> = conflicts.filter { it.status == ConflictStatus.OPEN }
+
+    override suspend fun resolveConflict(conflictId: String, status: ConflictStatus) {
+        val idx = conflicts.indexOfFirst { it.id == conflictId }
+        if (idx >= 0) {
+            conflicts[idx] = conflicts[idx].copy(status = status)
+        }
+    }
 
     override suspend fun runConsolidation(projectId: String?, actor: String): KnowledgeRecord =
         saveKnowledgeRecord(null, projectId ?: "default", "/consolidations", "summary", "Brief", intelligence.buildConsolidationSummary(records.values.toList()), KnowledgeType.CONVERSATION_SUMMARY, EpistemicStatus.VERIFIED_FACT, "local", actor, 1f, emptyList(), "Consolidate").first

@@ -205,20 +205,27 @@ class RestApiHandler(
                     targetProjectId = requestedProject
                 )
                 if (check is AuthDecision.Denied) return denied(check)
-                val limit = (query["limit"]?.toIntOrNull() ?: 12).coerceAtMost(profile.limits.maxRetrievalItems)
+                val limit = (query["limit"]?.toIntOrNull() ?: 8).coerceAtMost(profile.limits.maxRetrievalItems)
+                val maxTokens = (query["max_tokens"]?.toIntOrNull() ?: ContinuityBootstrapBuilder.DEFAULT_WAKE_UP_MAX_TOKENS)
+                    .coerceIn(200, 2000)
                 val packet = ContinuityBootstrapBuilder.buildScopedBootstrap(
                     profile = profile,
                     store = store,
                     authEngine = authEngine,
                     projectId = requestedProject,
                     topic = query["topic"],
-                    memoryLimit = limit
+                    memoryLimit = limit,
+                    maxTokens = maxTokens
                 )
                 val wantMarkdown = path.endsWith(".md") || query["format"]?.lowercase() in setOf("md", "markdown")
                 if (wantMarkdown) {
                     RestDispatchResult(200, contentType = "text/markdown; charset=utf-8", body = packet.wakeUpPrompt)
                 } else {
-                    RestDispatchResult(200, body = json(ContinuityBootstrapBuilder.toRestMap(packet)))
+                    val permittedIds = authEngine.filterByScope(profile, store.getAllRecords()).map { it.id }.toSet()
+                    val scopedConflicts = store.getOpenConflicts().filter {
+                        it.primaryRecordId in permittedIds && it.conflictingRecordId in permittedIds
+                    }
+                    RestDispatchResult(200, body = json(ContinuityBootstrapBuilder.toRestMap(packet, scopedConflicts, maxTokens)))
                 }
             }
 
@@ -760,15 +767,20 @@ class RestApiHandler(
                 )
                 if (check is AuthDecision.Denied) return denied(check)
                 val queryText = payload.str("query").orEmpty()
+                if (queryText.isBlank()) {
+                    return RestDispatchResult(200, body = json(mapOf("count" to 0, "results" to emptyList<Any>())))
+                }
                 val detail = DetailLevel.parse(payload.str("detail"), DetailLevel.SNIPPET)
-                val maxTokens = payload.num("max_tokens")?.toInt() ?: 800
+                val maxTokens = (payload.num("max_tokens")?.toInt() ?: 600).coerceAtLeast(20)
                 val limit = (payload.num("limit")?.toInt() ?: 15).coerceAtMost(profile.limits.maxRetrievalItems)
                 val type = payload.str("type")?.let { runCatching { KnowledgeType.valueOf(it.uppercase()) }.getOrNull() }
                 val epistemic = payload.str("epistemic_status")?.let { runCatching { EpistemicStatus.valueOf(it.uppercase()) }.getOrNull() }
                 val minConfidence = payload.num("min_confidence")?.toFloat()
-                val minScore = payload.num("min_score")?.toFloat() ?: 0f
+                val minScore = payload.num("min_score")?.toFloat() ?: com.example.brain.intelligence.HybridRetrievalEngine.DEFAULT_MIN_SCORE
                 val maxSnippets = (payload.num("max_snippets_per_record")?.toInt() ?: 2).coerceIn(1, 5)
                 val compact = payload.bool("compact")
+                val includeStats = payload.bool("include_stats")
+                val includeLinks = payload.bool("include_links")
                 val format = payload.str("format")?.lowercase() ?: "json"
                 val semantic = Permission.SEMANTIC_SEARCH in profile.permissions
 
@@ -781,6 +793,22 @@ class RestApiHandler(
                     limit = (limit * 2).coerceAtMost(profile.limits.maxRetrievalItems.coerceAtLeast(limit))
                 ).filter { canReadRecordType(profile, it.record.type) }.take(limit)
 
+                val linkedHints = if (includeLinks && rawResults.isNotEmpty()) {
+                    val permittedById = authEngine.filterByScope(profile, store.getAllRecords()).associateBy { it.id }
+                    rawResults.associate { hit ->
+                        val hints = store.getRelationships(hit.record.id).mapNotNull { rel ->
+                            val neighborId = if (rel.sourceId == hit.record.id) rel.targetId else rel.sourceId
+                            val neighbor = permittedById[neighborId] ?: return@mapNotNull null
+                            com.example.brain.intelligence.LinkedRecordHint(neighbor.id, neighbor.title, rel.relationType)
+                        }.distinctBy { it.id }.take(5)
+                        hit.record.id to hints
+                    }
+                } else {
+                    emptyMap()
+                }
+
+                val useCompactWire = compact || maxTokens <= 160
+                val envelopeChars = if (includeStats) 220 else if (useCompactWire) 28 else 64
                 val packed = TokenEfficientRetrievalEngine.packResults(
                     query = queryText,
                     results = rawResults,
@@ -792,24 +820,28 @@ class RestApiHandler(
                     minConfidence = minConfidence,
                     folderFilter = payload.str("folder"),
                     maxSnippetsPerRecord = maxSnippets,
-                    compact = compact
+                    compact = compact,
+                    includeStats = includeStats,
+                    linkedHintsByRecordId = linkedHints,
+                    envelopeOverheadChars = envelopeChars
                 )
 
                 if (format == "compact_md") {
                     RestDispatchResult(200, contentType = "text/markdown; charset=utf-8", body = packed.compactMarkdown)
                 } else {
-                    RestDispatchResult(
-                        200,
-                        body = json(
-                            mapOf(
-                                "query" to queryText,
-                                "semantic_used" to semantic,
-                                "count" to packed.hits.size,
-                                "token_budget" to packed.budget.toMap(),
-                                "results" to packed.hits.map { it.toProtocolMap(detail, compact) }
-                            )
-                        )
-                    )
+                    val resp = buildMap<String, Any?> {
+                        if (includeStats) {
+                            put("query", queryText.take(60))
+                            put("semantic_used", semantic)
+                            put("token_budget", packed.budget.toMap())
+                        }
+                        put("count", packed.hits.size)
+                        put("results", packed.hits.map { it.toProtocolMap(detail, useCompactWire, includeStats) })
+                        if (packed.budget.omittedRecords.isNotEmpty()) {
+                            put("more", packed.budget.omittedRecords.size)
+                        }
+                    }
+                    RestDispatchResult(200, body = json(resp))
                 }
             }
 

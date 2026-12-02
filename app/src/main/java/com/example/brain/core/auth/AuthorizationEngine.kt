@@ -50,6 +50,7 @@ class AuthorizationEngine(
             "system_health" to setOf(Permission.READ_SERVER_STATUS),
             "consolidate_memory" to setOf(Permission.REQUEST_CONSOLIDATION),
             "detect_conflicts" to setOf(Permission.READ_MEMORIES, Permission.SEARCH_KNOWLEDGE),
+            "resolve_conflict" to setOf(Permission.EDIT_MEMORIES),
             "export_knowledge" to setOf(Permission.BACKUP),
             "backup" to setOf(Permission.BACKUP),
             "extract_memories" to setOf(Permission.READ_DOCUMENTS, Permission.WRITE_MEMORIES),
@@ -73,7 +74,7 @@ class AuthorizationEngine(
             "remember", "update_memory", "delete_memory",
             "create_document", "update_document", "link_entities",
             "register_agent", "record_observation", "record_decision",
-            "consolidate_memory", "extract_memories",
+            "consolidate_memory", "extract_memories", "resolve_conflict",
             "update_persona", "save_handoff",
             "attach_file", "delete_attachment"
         )
@@ -275,6 +276,11 @@ class AuthorizationEngine(
         }
         return AuthDecision.Allowed(profile)
     }
+
+    fun filterByScope(
+        profile: AccessProfile,
+        records: List<KnowledgeRecord>
+    ): List<KnowledgeRecord> = records.filter { profile.scope.permitsRecord(it) }
 
     fun filterPermittedRecords(
         profile: AccessProfile,

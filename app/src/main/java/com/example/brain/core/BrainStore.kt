@@ -109,6 +109,7 @@ interface BrainStore {
 
     suspend fun getAuditLogsForProfile(profileId: String, limit: Int = 50): List<AuditLogEntry>
     suspend fun getOpenConflicts(): List<ConflictRecord>
+    suspend fun resolveConflict(conflictId: String, status: com.example.brain.core.model.ConflictStatus)
     suspend fun runConsolidation(projectId: String? = null, actor: String = "operator"): KnowledgeRecord
     suspend fun scanAllConflicts(): List<ConflictRecord>
     fun exportRecordAsMarkdown(record: KnowledgeRecord): String

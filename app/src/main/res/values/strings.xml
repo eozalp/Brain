@@ -21,4 +21,7 @@
     <string name="cd_refresh">Refresh diagnostics</string>
     <string name="cd_paste">Paste URL from clipboard</string>
     <string name="cd_open_external">Open setup console in browser</string>
+    <string name="cd_share_kit">Share connection kit</string>
+    <string name="cd_toggle_qr">Toggle endpoint QR code</string>
+    <string name="cd_connection_kit">Open 1-tap connection kit</string>
 </resources>

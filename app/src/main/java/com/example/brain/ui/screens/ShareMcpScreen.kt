@@ -59,10 +59,10 @@ import com.example.brain.core.model.Project
 import com.example.brain.core.model.ScopeRestriction
 import com.example.brain.core.model.ServerConfig
 import com.example.brain.core.model.ServerRuntimeState
+import com.example.brain.protocol.ClientConnectionKitGenerator
 import com.example.brain.protocol.NetworkDiagnostics
-import com.example.brain.ui.components.MonoCodeBlock
+import com.example.brain.ui.components.MultiLlmConnectionKitCard
 import com.example.brain.ui.components.ObsidianCard
-import com.example.brain.ui.components.QrCodeDisplay
 import com.example.brain.ui.components.StatusPill
 import com.example.brain.ui.components.copyToClipboard
 import com.example.ui.theme.AmberContainer
@@ -101,14 +101,22 @@ fun ShareMcpScreen(
         onCreated: (CreatedProfileResult) -> Unit
     ) -> Unit,
     onDismissToken: () -> Unit,
+    onNotifyCopied: (String) -> Unit = {},
     onBack: () -> Unit
 ) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
 
     // 8-Step Guided Share Access Workflow
+    val defaultMethod = remember(serverConfig.publicProxyBaseUrl, diagnostics.tailscaleDetected) {
+        when {
+            ClientConnectionKitGenerator.hasPublicHttpsConfigured(serverConfig) -> NetworkMethod.PUBLIC_HTTPS
+            diagnostics.tailscaleDetected -> NetworkMethod.TAILSCALE
+            else -> NetworkMethod.LOCAL_NETWORK
+        }
+    }
     var step by remember { mutableIntStateOf(1) }
-    var networkMethod by remember { mutableStateOf(NetworkMethod.LOCAL_NETWORK) }
+    var networkMethod by remember { mutableStateOf(defaultMethod) }
     var allowedProtocol by remember { mutableStateOf(AccessProtocol.BOTH) }
     var agentName by remember { mutableStateOf("") }
     var preset by remember { mutableStateOf(PermissionPreset.READ_ONLY) }
@@ -120,13 +128,12 @@ fun ShareMcpScreen(
     var expiration by remember { mutableStateOf(ExpirationOption.SEVEN_DAYS) }
     var rateLimitText by remember { mutableStateOf(serverConfig.defaultRateLimitPerMinute.toString()) }
     var maxWriteKbText by remember { mutableStateOf("64") }
-    var allowedCidrsText by remember { mutableStateOf(NetworkMethod.LOCAL_NETWORK.defaultCidr) }
+    var allowedCidrsText by remember { mutableStateOf(defaultMethod.defaultCidr) }
     var requireDestructiveApproval by remember { mutableStateOf(true) }
 
     var createdResult by remember { mutableStateOf<CreatedProfileResult?>(null) }
     var tokenRevealedOnce by remember { mutableStateOf(false) }
     var tokenConcealedPermanently by remember { mutableStateOf(false) }
-    var selectedClientConfig by remember { mutableStateOf("opencode") }
 
     val stepTitles = listOf(
         "1. Network & API Protocol",
@@ -220,7 +227,6 @@ fun ShareMcpScreen(
                                     borderColor = if (selected) ElectricCyan else MaterialTheme.colorScheme.outline,
                                     onClick = {
                                         allowedProtocol = proto
-                                        selectedClientConfig = if (proto == AccessProtocol.REST_API) "rest_curl" else "opencode"
                                     }
                                 ) {
                                     Text(proto.label, style = MaterialTheme.typography.titleMedium)
@@ -246,14 +252,14 @@ fun ShareMcpScreen(
                             OutlinedTextField(
                                 value = agentName,
                                 onValueChange = { agentName = it },
-                                label = { Text("Agent Name (e.g., OpenCode Dev, Claude Research)") },
+                                label = { Text("Agent Name (e.g., Claude Desktop, Cursor, OpenCode)") },
                                 singleLine = true,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("share_agent_name_input")
                             )
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                items(listOf("OpenCode", "Claude", "Gemini", "Research Agent")) { suggestion ->
+                                items(listOf("Claude Desktop", "Cursor", "OpenCode", "Gemini CLI", "ChatGPT", "Claude Code")) { suggestion ->
                                     FilterChip(
                                         selected = agentName == suggestion,
                                         onClick = { agentName = suggestion },
@@ -472,11 +478,6 @@ fun ShareMcpScreen(
                             port = serverConfig.port,
                             publicProxyBaseUrl = serverConfig.publicProxyBaseUrl
                         )
-                        val qrEndpoint = if (minted.profile.allowedProtocol == AccessProtocol.REST_API) {
-                            "$restBaseUrl/guide"
-                        } else {
-                            mcpEndpoint
-                        }
                         val displayedSecret = when {
                             tokenConcealedPermanently -> "<ALREADY_SHOWN_ONCE_ROTATE_IF_LOST>"
                             tokenRevealedOnce -> minted.oneTimePlaintextToken
@@ -525,7 +526,7 @@ fun ShareMcpScreen(
                                     color = AmberWarn
                                 )
                                 Text(
-                                    text = "Brain stores only a salted SHA-256 hash. Reveal and copy this secret once now.",
+                                    text = "Brain stores only a salted SHA-256 hash. Reveal once to populate the 1-Tap Connection Kits below.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -547,6 +548,7 @@ fun ShareMcpScreen(
                                             },
                                             modifier = Modifier
                                                 .weight(1f)
+                                                .height(48.dp)
                                                 .testTag("share_reveal_token_button")
                                         ) {
                                             Icon(
@@ -559,9 +561,11 @@ fun ShareMcpScreen(
                                         Button(
                                             onClick = {
                                                 copyToClipboard(context, "Brain API Key", minted.oneTimePlaintextToken)
+                                                onNotifyCopied("API Key")
                                             },
                                             modifier = Modifier
                                                 .weight(1f)
+                                                .height(48.dp)
                                                 .testTag("share_copy_token_button")
                                         ) {
                                             Text("Copy Key")
@@ -571,74 +575,22 @@ fun ShareMcpScreen(
                             }
                         }
 
-                        // Credential-Free QR Code (strictly endpoint URL only)
+                        // 1-Tap Multi-LLM Connection Kits + Credential-Free QR
                         item {
-                            ObsidianCard(containerColor = ObsidianSurface) {
-                                Text("Endpoint QR Code (No Credentials Embedded)", style = MaterialTheme.typography.titleSmall)
-                                Text(
-                                    text = "Safe to scan across devices: contains only the endpoint URL, never your API key or token.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.Center
-                                ) {
-                                    QrCodeDisplay(payload = qrEndpoint)
-                                }
-                            }
-                        }
-
-                        // Client Configuration & First-Contact Navigation Snippets
-                        item {
-                            val snippetTabs = buildList {
-                                if (minted.profile.allowedProtocol != AccessProtocol.REST_API) {
-                                    add("opencode" to "OpenCode")
-                                    add("claude" to "Claude")
-                                    add("gemini" to "Gemini")
-                                }
-                                if (minted.profile.allowedProtocol != AccessProtocol.MCP_STREAMABLE_HTTP) {
-                                    add("rest_curl" to "REST cURL")
-                                }
-                                add("agent_prompt" to "Agent Prompt")
-                            }
-                            val activeTab = if (snippetTabs.any { it.first == selectedClientConfig }) {
-                                selectedClientConfig
-                            } else {
-                                snippetTabs.first().first
-                            }
-                            ObsidianCard(containerColor = ObsidianSurface) {
-                                Text("Client Config & First-Contact Guide", style = MaterialTheme.typography.titleSmall)
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    items(snippetTabs) { (key, label) ->
-                                        FilterChip(
-                                            selected = activeTab == key,
-                                            onClick = { selectedClientConfig = key },
-                                            label = { Text(label) }
-                                        )
-                                    }
-                                }
-                                val configToken = if (tokenRevealedOnce && !tokenConcealedPermanently) {
+                            MultiLlmConnectionKitCard(
+                                agentName = minted.profile.agentName,
+                                allowedProtocol = minted.profile.allowedProtocol,
+                                defaultNetworkMethod = networkMethod,
+                                serverConfig = serverConfig,
+                                diagnostics = diagnostics,
+                                oneTimePlaintextToken = if (tokenRevealedOnce && !tokenConcealedPermanently) {
                                     minted.oneTimePlaintextToken
                                 } else {
-                                    "<PASTE_ONE_TIME_API_KEY>"
-                                }
-                                val snippetBody = when (activeTab) {
-                                    "rest_curl" -> NetworkDiagnostics.buildRestCurlSnippet(restBaseUrl, configToken)
-                                    "agent_prompt" -> NetworkDiagnostics.buildFirstContactAgentPrompt(restBaseUrl, mcpEndpoint, configToken)
-                                    else -> NetworkDiagnostics.buildClientConfigSnippet(activeTab, mcpEndpoint, configToken)
-                                }
-                                val snippetLabel = when (activeTab) {
-                                    "rest_curl" -> "REST API FIRST-CONTACT CURL"
-                                    "agent_prompt" -> "FIRST-CONTACT AGENT NAVIGATION PROMPT"
-                                    else -> "${activeTab.uppercase()} MCP CONFIG"
-                                }
-                                MonoCodeBlock(
-                                    label = snippetLabel,
-                                    text = snippetBody,
-                                    copyTag = "share_copy_config_button"
-                                )
-                            }
+                                    null
+                                },
+                                showQrByDefault = true,
+                                onCopied = onNotifyCopied
+                            )
                         }
                     }
                 }

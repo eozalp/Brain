@@ -354,6 +354,7 @@ fun BrainApp(viewModel: BrainViewModel) {
                                 viewModel.createAccessProfile(name, preset, net, proto, perms, scope, limits, exp, cb)
                             },
                             onDismissToken = { viewModel.dismissOneTimeToken() },
+                            onNotifyCopied = { label -> viewModel.notifyCopied(label) },
                             onBack = { navController.popBackStack() }
                         )
                     }
@@ -377,6 +378,8 @@ fun BrainApp(viewModel: BrainViewModel) {
                     composable(BrainRoutes.CONNECTIONS) {
                         ConnectionsScreen(
                             profiles = profiles,
+                            serverConfig = serverConfig,
+                            diagnostics = diagnostics,
                             rotatedTokenDialog = oneTimeToken,
                             onShareMcp = { navController.navigate(BrainRoutes.SHARE_MCP) },
                             onPauseResume = { id, status -> viewModel.setProfileStatus(id, status) },
@@ -384,6 +387,7 @@ fun BrainApp(viewModel: BrainViewModel) {
                             onRotateToken = { id -> viewModel.rotateToken(id) },
                             onEditPermissions = { id -> navController.navigate(BrainRoutes.permissionEditorRoute(id)) },
                             onViewLogs = { navController.navigate(BrainRoutes.SECURITY_AUDIT) },
+                            onNotifyCopied = { label -> viewModel.notifyCopied(label) },
                             onDismissRotatedToken = { viewModel.dismissOneTimeToken() }
                         )
                     }

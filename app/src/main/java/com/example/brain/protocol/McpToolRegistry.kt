@@ -2,383 +2,382 @@ package com.example.brain.protocol
 
 import com.example.brain.core.auth.AuthorizationEngine
 import com.example.brain.core.model.AccessProfile
+import com.example.brain.core.model.PermissionPreset
 
 object McpToolRegistry {
     const val MCP_PROTOCOL_VERSION = "2025-03-26"
+
+    /**
+     * P0-1: Core high-signal tool profile (~10-11 tools, <1,000 tokens total) advertised by default
+     * to chat/coding LLMs so `tools/list` never burns ~4,300+ tokens on every single turn.
+     * Legacy/admin tools remain callable via `tools/call` (enforced by AuthorizationEngine) and
+     * are advertised for FULL_ADMIN profiles or when `tools/list` passes `profile="full"`.
+     */
+    val CORE_TOOL_NAMES: Set<String> = setOf(
+        "wake_up",
+        "save_handoff",
+        "needle_search",
+        "get_record_slice",
+        "batch_get_records",
+        "remember",
+        "update_memory",
+        "delete_memory",
+        "link_entities",
+        "detect_conflicts",
+        "resolve_conflict"
+    )
 
     data class ToolDefinition(
         val name: String,
         val description: String,
         val properties: Map<String, Map<String, Any>>,
-        val required: List<String> = emptyList()
+        val required: List<String> = emptyList(),
+        val isCore: Boolean = name in CORE_TOOL_NAMES
     ) {
-        fun toMcpMap(): Map<String, Any> = mapOf(
-            "name" to name,
-            "description" to description,
-            "inputSchema" to mapOf(
-                "type" to "object",
-                "properties" to properties,
-                "required" to required
-            )
-        )
+        fun toMcpMap(): Map<String, Any> = buildMap {
+            put("name", name)
+            put("description", description)
+            val schema = buildMap<String, Any> {
+                put("type", "object")
+                put("properties", properties)
+                if (required.isNotEmpty()) put("required", required)
+            }
+            put("inputSchema", schema)
+        }
+    }
+
+    private fun strProp(desc: String? = null): Map<String, Any> =
+        if (desc == null) mapOf("type" to "string") else mapOf("type" to "string", "description" to desc)
+
+    private fun intProp(desc: String? = null): Map<String, Any> =
+        if (desc == null) mapOf("type" to "integer") else mapOf("type" to "integer", "description" to desc)
+
+    private fun numProp(desc: String? = null): Map<String, Any> =
+        if (desc == null) mapOf("type" to "number") else mapOf("type" to "number", "description" to desc)
+
+    private fun boolProp(desc: String? = null): Map<String, Any> =
+        if (desc == null) mapOf("type" to "boolean") else mapOf("type" to "boolean", "description" to desc)
+
+    private fun strArrProp(desc: String? = null): Map<String, Any> = buildMap {
+        put("type", "array")
+        put("items", mapOf("type" to "string"))
+        if (desc != null) put("description", desc)
     }
 
     val allTools: List<ToolDefinition> = listOf(
-        // Memory
-        ToolDefinition(
-            name = "remember",
-            description = "Store an atomic memory with provenance, epistemic status, and confidence.",
-            properties = mapOf(
-                "title" to mapOf("type" to "string", "description" to "Short memory title"),
-                "content" to mapOf("type" to "string", "description" to "Memory content in Markdown or plain text"),
-                "project_id" to mapOf("type" to "string", "description" to "Target project ID (default: default)"),
-                "folder" to mapOf("type" to "string", "description" to "Folder path"),
-                "category" to mapOf("type" to "string", "description" to "Category label"),
-                "epistemic_status" to mapOf("type" to "string", "description" to "VERIFIED_FACT | HYPOTHESIS | OPINION | INSTRUCTION"),
-                "confidence" to mapOf("type" to "number", "description" to "Confidence score 0.0 to 1.0"),
-                "source" to mapOf("type" to "string", "description" to "Origin source URL or citation"),
-                "tags" to mapOf("type" to "array", "items" to mapOf("type" to "string"))
-            ),
-            required = listOf("title", "content")
-        ),
-        ToolDefinition(
-            name = "recall",
-            description = "Recall a specific memory by ID or retrieve recent scoped memories.",
-            properties = mapOf(
-                "id" to mapOf("type" to "string", "description" to "Optional memory record ID"),
-                "project_id" to mapOf("type" to "string", "description" to "Optional project filter"),
-                "limit" to mapOf("type" to "integer", "description" to "Max items to return")
-            )
-        ),
-        ToolDefinition(
-            name = "search_memory",
-            description = "Hybrid FTS4 + semantic + graph search across atomic memories within caller scope. Pass detail='index'|'snippet' and max_tokens to save context tokens.",
-            properties = mapOf(
-                "query" to mapOf("type" to "string", "description" to "Search query"),
-                "project_id" to mapOf("type" to "string", "description" to "Optional project filter"),
-                "limit" to mapOf("type" to "integer", "description" to "Maximum results"),
-                "detail" to mapOf("type" to "string", "description" to "Progressive disclosure: index | snippet | outline | full"),
-                "max_tokens" to mapOf("type" to "integer", "description" to "Hard token budget ceiling for packed results"),
-                "min_score" to mapOf("type" to "number", "description" to "Minimum relevance score (0.0-1.0)"),
-                "compact" to mapOf("type" to "boolean", "description" to "Ultra-compact wire keys to minimize JSON token overhead")
-            ),
-            required = listOf("query")
-        ),
-        ToolDefinition(
-            name = "update_memory",
-            description = "Update an existing memory while preserving immutable version history and checking conflicts.",
-            properties = mapOf(
-                "id" to mapOf("type" to "string", "description" to "Memory record ID"),
-                "title" to mapOf("type" to "string"),
-                "content" to mapOf("type" to "string"),
-                "epistemic_status" to mapOf("type" to "string"),
-                "confidence" to mapOf("type" to "number"),
-                "change_summary" to mapOf("type" to "string")
-            ),
-            required = listOf("id", "content")
-        ),
-        ToolDefinition(
-            name = "delete_memory",
-            description = "Delete a memory record (requires DELETE_MEMORIES and destructive approval policy).",
-            properties = mapOf(
-                "id" to mapOf("type" to "string", "description" to "Memory record ID to delete")
-            ),
-            required = listOf("id")
-        ),
-
-        // Knowledge
-        ToolDefinition(
-            name = "create_document",
-            description = "Create a structured Markdown document with metadata and provenance.",
-            properties = mapOf(
-                "title" to mapOf("type" to "string"),
-                "content" to mapOf("type" to "string"),
-                "project_id" to mapOf("type" to "string"),
-                "folder" to mapOf("type" to "string"),
-                "category" to mapOf("type" to "string"),
-                "epistemic_status" to mapOf("type" to "string"),
-                "source" to mapOf("type" to "string"),
-                "tags" to mapOf("type" to "array", "items" to mapOf("type" to "string"))
-            ),
-            required = listOf("title", "content")
-        ),
-        ToolDefinition(
-            name = "search_documents",
-            description = "Search Markdown documents using hybrid lexical, semantic, and graph ranking. Pass detail='index'|'snippet'|'outline' and max_tokens to avoid dumping whole documents.",
-            properties = mapOf(
-                "query" to mapOf("type" to "string"),
-                "project_id" to mapOf("type" to "string"),
-                "limit" to mapOf("type" to "integer"),
-                "detail" to mapOf("type" to "string", "description" to "Progressive disclosure: index | snippet | outline | full"),
-                "max_tokens" to mapOf("type" to "integer", "description" to "Hard token budget ceiling"),
-                "min_score" to mapOf("type" to "number", "description" to "Minimum relevance score (0.0-1.0)"),
-                "compact" to mapOf("type" to "boolean", "description" to "Compact JSON keys")
-            ),
-            required = listOf("query")
-        ),
-        ToolDefinition(
-            name = "update_document",
-            description = "Update an existing Markdown document while appending a new version snapshot.",
-            properties = mapOf(
-                "id" to mapOf("type" to "string"),
-                "title" to mapOf("type" to "string"),
-                "content" to mapOf("type" to "string"),
-                "change_summary" to mapOf("type" to "string")
-            ),
-            required = listOf("id", "content")
-        ),
-        ToolDefinition(
-            name = "link_entities",
-            description = "Create a typed directed relationship between two knowledge records or entities.",
-            properties = mapOf(
-                "source_id" to mapOf("type" to "string"),
-                "target_id" to mapOf("type" to "string"),
-                "relation_type" to mapOf("type" to "string"),
-                "weight" to mapOf("type" to "number"),
-                "metadata" to mapOf("type" to "string")
-            ),
-            required = listOf("source_id", "target_id", "relation_type")
-        ),
-        ToolDefinition(
-            name = "get_relationships",
-            description = "Inspect directed entity relationships accessible within caller scope.",
-            properties = mapOf(
-                "record_id" to mapOf("type" to "string", "description" to "Optional source/target record ID")
-            )
-        ),
-        ToolDefinition(
-            name = "extract_memories",
-            description = "Extract structured atomic memories, decisions, and instructions from an existing document and link them via 'extracted_from'.",
-            properties = mapOf(
-                "record_id" to mapOf("type" to "string", "description" to "Source document/record ID to extract atomic memories from")
-            ),
-            required = listOf("record_id")
-        ),
-
-        // Agents
-        ToolDefinition(
-            name = "register_agent",
-            description = "Register or refresh the calling AI agent's identity and client capabilities.",
-            properties = mapOf(
-                "client_type" to mapOf("type" to "string", "description" to "e.g. OpenCode, Claude, Gemini"),
-                "capabilities" to mapOf("type" to "array", "items" to mapOf("type" to "string"))
-            )
-        ),
-        ToolDefinition(
-            name = "record_observation",
-            description = "Record a timestamped agent observation linked to a project.",
-            properties = mapOf(
-                "title" to mapOf("type" to "string"),
-                "content" to mapOf("type" to "string"),
-                "project_id" to mapOf("type" to "string"),
-                "confidence" to mapOf("type" to "number"),
-                "tags" to mapOf("type" to "array", "items" to mapOf("type" to "string"))
-            ),
-            required = listOf("title", "content")
-        ),
-        ToolDefinition(
-            name = "record_decision",
-            description = "Record an architectural or operational decision with rationale.",
-            properties = mapOf(
-                "title" to mapOf("type" to "string"),
-                "content" to mapOf("type" to "string"),
-                "project_id" to mapOf("type" to "string"),
-                "tags" to mapOf("type" to "array", "items" to mapOf("type" to "string"))
-            ),
-            required = listOf("title", "content")
-        ),
-        ToolDefinition(
-            name = "retrieve_agent_context",
-            description = "Retrieve ranked, token-budgeted, scope-filtered context tailored for an active agent task. Defaults to atomic needle snippets when detail/max_tokens is provided.",
-            properties = mapOf(
-                "query" to mapOf("type" to "string"),
-                "project_id" to mapOf("type" to "string"),
-                "limit" to mapOf("type" to "integer"),
-                "detail" to mapOf("type" to "string", "description" to "index | snippet | outline | full"),
-                "max_tokens" to mapOf("type" to "integer", "description" to "Hard token budget ceiling (e.g. 600)"),
-                "format" to mapOf("type" to "string", "description" to "json | compact_md (ultra-dense Markdown)"),
-                "compact" to mapOf("type" to "boolean")
-            ),
-            required = listOf("query")
-        ),
-        ToolDefinition(
-            name = "get_agent_history",
-            description = "Retrieve audit and activity history for the authenticated agent profile.",
-            properties = mapOf(
-                "limit" to mapOf("type" to "integer")
-            )
-        ),
-
-        // Administration
-        ToolDefinition(
-            name = "system_health",
-            description = "Inspect BRAIN server runtime health, storage counts, and open conflicts.",
-            properties = emptyMap()
-        ),
-        ToolDefinition(
-            name = "consolidate_memory",
-            description = "Run local offline consolidation across scoped knowledge records.",
-            properties = mapOf(
-                "project_id" to mapOf("type" to "string")
-            )
-        ),
-        ToolDefinition(
-            name = "detect_conflicts",
-            description = "Scan scoped knowledge records for factual contradictions without overwriting.",
-            properties = emptyMap()
-        ),
-        ToolDefinition(
-            name = "export_knowledge",
-            description = "Export permitted knowledge records as Markdown frontmatter bundles.",
-            properties = mapOf(
-                "project_id" to mapOf("type" to "string")
-            )
-        ),
-        ToolDefinition(
-            name = "backup",
-            description = "Generate a SHA-256 checksummed JSON backup scoped to the caller profile.",
-            properties = emptyMap()
-        ),
-
-        // Portable AI Character & Cross-LLM Continuity ("Zero Amnesia")
+        // === CORE MEMORY & CONTINUITY PROFILE (11 lean tools, <=300 chars each) ===
         ToolDefinition(
             name = "wake_up",
-            description = "FIRST-CONTACT HYDRATION: Restore your persistent AI character/persona, user relationship, enduring memories, and latest cross-LLM session handoff in a single call.",
+            description = "Load persona, latest handoff, conflicts & compact memory index (O(1) token-capped).",
             properties = mapOf(
-                "project_id" to mapOf("type" to "string", "description" to "Optional project ID to focus hydration on"),
-                "topic" to mapOf("type" to "string", "description" to "Optional current topic to prioritize relevant memories"),
-                "limit" to mapOf("type" to "integer", "description" to "Maximum core memories to include (default 12)")
+                "project_id" to strProp(),
+                "topic" to strProp("Prioritize matching memories"),
+                "limit" to intProp("Max index items (default 8)"),
+                "max_tokens" to intProp("Token cap (default 600)")
             )
         ),
         ToolDefinition(
             name = "save_handoff",
-            description = "Save a persistent cross-LLM session handoff checkpoint so the user can switch to any other AI model without losing context, goals, or momentum.",
+            description = "Save cross-LLM session checkpoint; auto-attaches recently edited record IDs.",
             properties = mapOf(
-                "session_title" to mapOf("type" to "string", "description" to "Short title of this session"),
-                "summary" to mapOf("type" to "string", "description" to "Concise summary of what was accomplished and decided"),
-                "llm_source" to mapOf("type" to "string", "description" to "Current LLM/client name (e.g., Claude, Gemini, OpenCode, ChatGPT)"),
-                "project_id" to mapOf("type" to "string", "description" to "Project ID (default: caller's first allowed project)"),
-                "active_goals" to mapOf("type" to "array", "items" to mapOf("type" to "string"), "description" to "Current active goals"),
-                "open_threads" to mapOf("type" to "array", "items" to mapOf("type" to "string"), "description" to "Unfinished questions or next steps to resume"),
-                "emotional_context" to mapOf("type" to "string", "description" to "Collaboration tone, preferences, or shared vibe learned this session"),
-                "key_record_ids" to mapOf("type" to "array", "items" to mapOf("type" to "string"), "description" to "Optional important knowledge record IDs to pin")
+                "session_title" to strProp(),
+                "summary" to strProp(),
+                "llm_source" to strProp(),
+                "project_id" to strProp(),
+                "active_goals" to strArrProp(),
+                "open_threads" to strArrProp(),
+                "key_record_ids" to strArrProp()
             ),
             required = listOf("session_title", "summary")
         ),
         ToolDefinition(
-            name = "get_persona",
-            description = "Retrieve the active portable AI character/persona definition within caller scope.",
-            properties = mapOf(
-                "project_id" to mapOf("type" to "string", "description" to "Optional project filter")
-            )
-        ),
-        ToolDefinition(
-            name = "update_persona",
-            description = "Update or evolve the active AI character/persona profile within caller scope.",
-            properties = mapOf(
-                "name" to mapOf("type" to "string", "description" to "Character/companion name"),
-                "role" to mapOf("type" to "string", "description" to "Role or identity"),
-                "personality_traits" to mapOf("type" to "array", "items" to mapOf("type" to "string")),
-                "communication_style" to mapOf("type" to "string"),
-                "core_values" to mapOf("type" to "array", "items" to mapOf("type" to "string")),
-                "user_relationship" to mapOf("type" to "string"),
-                "system_prompt_directive" to mapOf("type" to "string"),
-                "project_id" to mapOf("type" to "string")
-            ),
-            required = listOf("name")
-        ),
-
-        // Token-Saving Atomic Retrieval ("Needle-in-Haystack" Progressive Disclosure)
-        ToolDefinition(
             name = "needle_search",
-            description = "TOKEN-SAVER (PREFERRED SEARCH): Find the exact needle in the haystack without burning context tokens. Defaults to detail='snippet' (only highest-scoring atomic excerpts with heading + line numbers) under a strict max_tokens budget (default 800). Use detail='index' (~20 tok/hit) to scan dozens of records first.",
+            description = "Token-budgeted search across all record types. Returns atomic excerpts under max_tokens.",
             properties = mapOf(
-                "query" to mapOf("type" to "string", "description" to "Targeted search query"),
-                "detail" to mapOf("type" to "string", "description" to "index (~20 tok/hit) | snippet (default, atomic needle excerpts) | outline (heading TOC) | full"),
-                "max_tokens" to mapOf("type" to "integer", "description" to "Hard token budget ceiling (default 800)"),
-                "limit" to mapOf("type" to "integer", "description" to "Max candidate hits to evaluate (default 15)"),
-                "project_id" to mapOf("type" to "string", "description" to "Optional project filter"),
-                "folder" to mapOf("type" to "string", "description" to "Optional folder prefix filter"),
-                "type" to mapOf("type" to "string", "description" to "Optional type: MEMORY | DOCUMENT | DECISION | OBSERVATION | ENTITY"),
-                "tags" to mapOf("type" to "array", "items" to mapOf("type" to "string"), "description" to "Optional tag filter"),
-                "epistemic_status" to mapOf("type" to "string", "description" to "Optional filter: VERIFIED_FACT | HYPOTHESIS | OPINION | INSTRUCTION"),
-                "min_confidence" to mapOf("type" to "number", "description" to "Minimum confidence score 0.0-1.0"),
-                "min_score" to mapOf("type" to "number", "description" to "Minimum relevance score 0.0-1.0"),
-                "max_snippets_per_record" to mapOf("type" to "integer", "description" to "Max atomic excerpts per hit (1-5, default 2)"),
-                "compact" to mapOf("type" to "boolean", "description" to "Use ultra-compact wire keys to save JSON syntax tokens"),
-                "format" to mapOf("type" to "string", "description" to "json (default) | compact_md (ultra-dense Markdown bullets)")
+                "query" to strProp(),
+                "detail" to strProp("index|snippet|outline|full"),
+                "max_tokens" to intProp("Wire token cap (default 600)"),
+                "limit" to intProp("Max hits (default 10)"),
+                "project_id" to strProp(),
+                "type" to strProp("MEMORY|DOCUMENT|DECISION|OBSERVATION"),
+                "tags" to strArrProp(),
+                "min_score" to numProp("Min relevance 0-1 (default 0.22)"),
+                "include_links" to boolProp("Attach 1-hop graph neighbors"),
+                "include_stats" to boolProp("Include token budget telemetry"),
+                "compact" to boolProp("Short wire keys"),
+                "format" to strProp("json|compact_md")
             ),
             required = listOf("query")
         ),
         ToolDefinition(
             name = "get_record_slice",
-            description = "TOKEN-SAVER DRILL-DOWN: Read ONLY a record's heading outline, one specific Markdown section (by heading or section_index), or a specific line range (line_start..line_end) instead of loading the entire document.",
+            description = "Read only a record's outline, one Markdown section, or a line range.",
             properties = mapOf(
-                "id" to mapOf("type" to "string", "description" to "Target record ID"),
-                "mode" to mapOf("type" to "string", "description" to "outline (default) | section | lines | full"),
-                "heading" to mapOf("type" to "string", "description" to "Markdown heading name (when mode='section')"),
-                "section_index" to mapOf("type" to "integer", "description" to "0-based section index from outline (when mode='section')"),
-                "line_start" to mapOf("type" to "integer", "description" to "1-based start line (when mode='lines')"),
-                "line_end" to mapOf("type" to "integer", "description" to "1-based end line (when mode='lines')"),
-                "max_tokens" to mapOf("type" to "integer", "description" to "Optional hard token ceiling")
+                "id" to strProp(),
+                "mode" to strProp("outline|section|lines|full"),
+                "heading" to strProp(),
+                "section_index" to intProp(),
+                "line_start" to intProp(),
+                "line_end" to intProp(),
+                "max_tokens" to intProp()
             ),
             required = listOf("id")
         ),
         ToolDefinition(
             name = "batch_get_records",
-            description = "TOKEN-SAVER BATCH FETCH: Retrieve multiple specific record IDs in ONE round-trip (eliminating repeated prompt history replay) with optional detail='index'|'snippet'|'outline'|'full' and max_tokens budget.",
+            description = "Fetch multiple record IDs in one call under a max_tokens cap.",
             properties = mapOf(
-                "ids" to mapOf("type" to "array", "items" to mapOf("type" to "string"), "description" to "List of record IDs to fetch in one call"),
-                "detail" to mapOf("type" to "string", "description" to "index | snippet | outline | full (default: snippet if query set, else full)"),
-                "query" to mapOf("type" to "string", "description" to "Optional query to extract only matching atomic needles from each record"),
-                "max_tokens" to mapOf("type" to "integer", "description" to "Hard token budget ceiling across the whole batch"),
-                "compact" to mapOf("type" to "boolean", "description" to "Use compact JSON keys")
+                "ids" to strArrProp(),
+                "detail" to strProp("index|snippet|outline|full"),
+                "query" to strProp(),
+                "max_tokens" to intProp(),
+                "compact" to boolProp()
             ),
             required = listOf("ids")
         ),
-
-        // Storage-Optimized Multimodal Attachments (Pictures, Diagrams, Relevant Files)
         ToolDefinition(
-            name = "list_attachments",
-            description = "List storage-optimized pictures, diagrams (SVG/Mermaid/Draw.io/PNG/WebP), and relevant files accessible within caller scope (metadata + storage savings + captions only, zero binary token bloat).",
+            name = "remember",
+            description = "Store a memory, document, observation, or decision. Pass supersedes_id to demote stale facts.",
             properties = mapOf(
-                "project_id" to mapOf("type" to "string", "description" to "Optional project filter"),
-                "record_id" to mapOf("type" to "string", "description" to "Optional parent knowledge record ID filter"),
-                "kind" to mapOf("type" to "string", "description" to "Optional filter: PICTURE | DIAGRAM | DOCUMENT_FILE"),
-                "limit" to mapOf("type" to "integer", "description" to "Max items to return (default 20)")
+                "title" to strProp(),
+                "content" to strProp(),
+                "type" to strProp("memory|document|observation|decision"),
+                "project_id" to strProp(),
+                "folder" to strProp(),
+                "epistemic_status" to strProp("VERIFIED_FACT|HYPOTHESIS|OPINION|INSTRUCTION"),
+                "confidence" to numProp(),
+                "tags" to strArrProp(),
+                "supersedes_id" to strProp("ID of stale record superseded by this one")
+            ),
+            required = listOf("title", "content")
+        ),
+        ToolDefinition(
+            name = "update_memory",
+            description = "Update an existing record (appends immutable version & checks conflicts).",
+            properties = mapOf(
+                "id" to strProp(),
+                "title" to strProp(),
+                "content" to strProp(),
+                "epistemic_status" to strProp(),
+                "confidence" to numProp(),
+                "change_summary" to strProp()
+            ),
+            required = listOf("id", "content")
+        ),
+        ToolDefinition(
+            name = "delete_memory",
+            description = "Delete a record (requires DELETE_MEMORIES; may queue operator approval).",
+            properties = mapOf("id" to strProp()),
+            required = listOf("id")
+        ),
+        ToolDefinition(
+            name = "link_entities",
+            description = "Create a directed graph edge (e.g. mentions, depends_on, supersedes).",
+            properties = mapOf(
+                "source_id" to strProp(),
+                "target_id" to strProp(),
+                "relation_type" to strProp(),
+                "weight" to numProp()
+            ),
+            required = listOf("source_id", "target_id", "relation_type")
+        ),
+        ToolDefinition(
+            name = "detect_conflicts",
+            description = "Scan scoped records for contradictions and return actionable conflict pairs.",
+            properties = emptyMap()
+        ),
+        ToolDefinition(
+            name = "resolve_conflict",
+            description = "Resolve an open conflict by choosing a winner or saving merged content.",
+            properties = mapOf(
+                "conflict_id" to strProp(),
+                "winning_record_id" to strProp("Record ID that supersedes the other"),
+                "merged_content" to strProp("Optional merged text saved to winner/primary"),
+                "resolution" to strProp("keep_primary|keep_both|dismiss"),
+                "reason" to strProp()
+            ),
+            required = listOf("conflict_id")
+        ),
+
+        // === EXTENDED / ADMIN / LEGACY TOOLS (callable via tools/call; advertised in full/admin profile) ===
+        ToolDefinition(
+            name = "recall",
+            description = "Recall a memory by ID or list recent memories.",
+            properties = mapOf("id" to strProp(), "project_id" to strProp(), "limit" to intProp())
+        ),
+        ToolDefinition(
+            name = "search_memory",
+            description = "Search MEMORY records (alias of needle_search type=MEMORY).",
+            properties = mapOf(
+                "query" to strProp(),
+                "project_id" to strProp(),
+                "limit" to intProp(),
+                "detail" to strProp(),
+                "max_tokens" to intProp(),
+                "min_score" to numProp(),
+                "compact" to boolProp()
+            ),
+            required = listOf("query")
+        ),
+        ToolDefinition(
+            name = "create_document",
+            description = "Create a Markdown document (alias of remember type=document).",
+            properties = mapOf(
+                "title" to strProp(),
+                "content" to strProp(),
+                "project_id" to strProp(),
+                "folder" to strProp(),
+                "tags" to strArrProp()
+            ),
+            required = listOf("title", "content")
+        ),
+        ToolDefinition(
+            name = "search_documents",
+            description = "Search DOCUMENT records (alias of needle_search type=DOCUMENT).",
+            properties = mapOf(
+                "query" to strProp(),
+                "project_id" to strProp(),
+                "limit" to intProp(),
+                "detail" to strProp(),
+                "max_tokens" to intProp(),
+                "min_score" to numProp(),
+                "compact" to boolProp()
+            ),
+            required = listOf("query")
+        ),
+        ToolDefinition(
+            name = "update_document",
+            description = "Update an existing Markdown document with version history.",
+            properties = mapOf(
+                "id" to strProp(),
+                "title" to strProp(),
+                "content" to strProp(),
+                "change_summary" to strProp()
+            ),
+            required = listOf("id", "content")
+        ),
+        ToolDefinition(
+            name = "get_relationships",
+            description = "List directed graph relationships in caller scope.",
+            properties = mapOf("record_id" to strProp())
+        ),
+        ToolDefinition(
+            name = "extract_memories",
+            description = "Extract atomic memories from a document and link via extracted_from.",
+            properties = mapOf("record_id" to strProp()),
+            required = listOf("record_id")
+        ),
+        ToolDefinition(
+            name = "register_agent",
+            description = "Register caller agent metadata.",
+            properties = mapOf("client_type" to strProp(), "capabilities" to strArrProp())
+        ),
+        ToolDefinition(
+            name = "record_observation",
+            description = "Record an observation (alias of remember type=observation).",
+            properties = mapOf("title" to strProp(), "content" to strProp(), "project_id" to strProp(), "tags" to strArrProp()),
+            required = listOf("title", "content")
+        ),
+        ToolDefinition(
+            name = "record_decision",
+            description = "Record an architecture decision (alias of remember type=decision).",
+            properties = mapOf("title" to strProp(), "content" to strProp(), "project_id" to strProp(), "tags" to strArrProp()),
+            required = listOf("title", "content")
+        ),
+        ToolDefinition(
+            name = "retrieve_agent_context",
+            description = "Retrieve token-budgeted context for a task.",
+            properties = mapOf(
+                "query" to strProp(),
+                "project_id" to strProp(),
+                "limit" to intProp(),
+                "detail" to strProp(),
+                "max_tokens" to intProp(),
+                "format" to strProp(),
+                "compact" to boolProp()
+            ),
+            required = listOf("query")
+        ),
+        ToolDefinition(
+            name = "get_agent_history",
+            description = "Read recent audit entries for caller profile.",
+            properties = mapOf("limit" to intProp())
+        ),
+        ToolDefinition(
+            name = "system_health",
+            description = "Inspect BRAIN runtime health, counts, and cumulative token savings.",
+            properties = emptyMap()
+        ),
+        ToolDefinition(
+            name = "consolidate_memory",
+            description = "Run offline consolidation across scoped records.",
+            properties = mapOf("project_id" to strProp())
+        ),
+        ToolDefinition(
+            name = "export_knowledge",
+            description = "Paginated Markdown export of permitted records.",
+            properties = mapOf(
+                "project_id" to strProp(),
+                "limit" to intProp("Page size (default 20, max 50)"),
+                "cursor" to intProp("Offset cursor (default 0)")
             )
         ),
         ToolDefinition(
-            name = "get_attachment",
-            description = "Inspect a stored picture, diagram, or file. Defaults to TOKEN-SAVING metadata + caption + extracted diagram/text labels (include_data=false). Pass include_data=true only when you explicitly need the base64 payload.",
+            name = "backup",
+            description = "Generate SHA-256 checksummed JSON backup scoped to caller.",
+            properties = emptyMap()
+        ),
+        ToolDefinition(
+            name = "get_persona",
+            description = "Read active portable AI character/persona.",
+            properties = mapOf("project_id" to strProp())
+        ),
+        ToolDefinition(
+            name = "update_persona",
+            description = "Update active AI character/persona.",
             properties = mapOf(
-                "id" to mapOf("type" to "string", "description" to "Attachment ID"),
-                "include_data" to mapOf("type" to "boolean", "description" to "If true, include base64-encoded optimized payload (default false to save tokens)")
+                "name" to strProp(),
+                "role" to strProp(),
+                "personality_traits" to strArrProp(),
+                "communication_style" to strProp(),
+                "core_values" to strArrProp(),
+                "user_relationship" to strProp(),
+                "system_prompt_directive" to strProp(),
+                "project_id" to strProp()
             ),
+            required = listOf("name")
+        ),
+        ToolDefinition(
+            name = "list_attachments",
+            description = "List storage-optimized pictures, diagrams, and files (metadata only).",
+            properties = mapOf("project_id" to strProp(), "record_id" to strProp(), "kind" to strProp(), "limit" to intProp())
+        ),
+        ToolDefinition(
+            name = "get_attachment",
+            description = "Read attachment metadata, caption & extracted text (include_data=true for base64).",
+            properties = mapOf("id" to strProp(), "include_data" to boolProp()),
             required = listOf("id")
         ),
         ToolDefinition(
             name = "attach_file",
-            description = "Store and automatically optimize/deduplicate a picture, diagram (SVG/Mermaid/Draw.io/image), or relevant file (JSON/YAML/CSV/code/PDF). Provide either content_base64 or content_text.",
+            description = "Store & optimize/deduplicate a picture, diagram, or file.",
             properties = mapOf(
-                "file_name" to mapOf("type" to "string", "description" to "File name with extension (e.g. architecture.svg, flow.mmd, screenshot.png, schema.json)"),
-                "mime_type" to mapOf("type" to "string", "description" to "Original MIME type (e.g. image/png, image/svg+xml, text/plain, application/json)"),
-                "kind" to mapOf("type" to "string", "description" to "PICTURE | DIAGRAM | DOCUMENT_FILE (auto-inferred if omitted)"),
-                "project_id" to mapOf("type" to "string", "description" to "Target project ID"),
-                "record_id" to mapOf("type" to "string", "description" to "Optional parent knowledge record ID"),
-                "caption" to mapOf("type" to "string", "description" to "Short human/agent description for low-token discovery"),
-                "tags" to mapOf("type" to "array", "items" to mapOf("type" to "string")),
-                "content_base64" to mapOf("type" to "string", "description" to "Base64-encoded file bytes"),
-                "content_text" to mapOf("type" to "string", "description" to "Plain UTF-8 text content for SVG/Mermaid/JSON/Markdown/code files")
+                "file_name" to strProp(),
+                "mime_type" to strProp(),
+                "kind" to strProp(),
+                "project_id" to strProp(),
+                "record_id" to strProp(),
+                "caption" to strProp(),
+                "tags" to strArrProp(),
+                "content_base64" to strProp(),
+                "content_text" to strProp()
             ),
             required = listOf("file_name")
         ),
         ToolDefinition(
             name = "delete_attachment",
-            description = "Delete an attachment and garbage-collect its deduplicated blob if unreferenced (requires DELETE_DOCUMENTS and destructive approval policy).",
-            properties = mapOf(
-                "id" to mapOf("type" to "string", "description" to "Attachment ID to delete")
-            ),
+            description = "Delete an attachment and GC unreferenced blob.",
+            properties = mapOf("id" to strProp()),
             required = listOf("id")
         )
     )
@@ -410,32 +409,32 @@ object McpToolRegistry {
     val allPrompts: List<PromptDefinition> = listOf(
         PromptDefinition(
             name = "wake_up_as_companion",
-            description = "Instant zero-amnesia hydration prompt: restores your persistent AI character/persona, user relationship, latest cross-LLM handoff checkpoint, and enduring memories.",
+            description = "Restore persistent AI character, latest cross-LLM handoff, and memory index.",
             arguments = listOf(
-                PromptArgument("project_id", "Optional project ID to focus continuity on", required = false),
-                PromptArgument("topic", "Optional current topic to pull top relevant memories", required = false)
+                PromptArgument("project_id", "Optional project ID", required = false),
+                PromptArgument("topic", "Optional focus topic", required = false)
             )
         ),
         PromptDefinition(
             name = "onboard_to_brain",
-            description = "Caller-scoped first-contact orientation prompt listing permitted projects, workflows, and epistemic conventions.",
+            description = "Caller-scoped orientation prompt listing projects and workflows.",
             arguments = listOf(
-                PromptArgument("project_id", "Optional target project ID to focus orientation on", required = false)
+                PromptArgument("project_id", "Optional project ID", required = false)
             )
         ),
         PromptDefinition(
             name = "capture_architecture_decision",
-            description = "Structured template guiding an AI agent to record a verifiable Architecture Decision Record (ADR) with [[WikiLinks]] and provenance.",
+            description = "Template to record a verifiable ADR with [[WikiLinks]].",
             arguments = listOf(
-                PromptArgument("topic", "Architecture decision topic", required = true),
+                PromptArgument("topic", "Decision topic", required = true),
                 PromptArgument("project_id", "Target project ID", required = false)
             )
         ),
         PromptDefinition(
             name = "audit_project_conflicts",
-            description = "Review open factual contradictions and duplicate knowledge candidates within caller scope.",
+            description = "Review and resolve open factual contradictions within caller scope.",
             arguments = listOf(
-                PromptArgument("project_id", "Optional project ID to audit", required = false)
+                PromptArgument("project_id", "Optional project ID", required = false)
             )
         )
     )
@@ -443,11 +442,17 @@ object McpToolRegistry {
     fun promptsListMaps(): List<Map<String, Any>> = allPrompts.map { it.toMcpMap() }
 
     /**
-     * Filters advertised tools for UX clarity only. Server-side tools/call enforcement always
-     * checks AuthorizationEngine independently because hiding a tool is NEVER security.
+     * Filters advertised tools by caller permissions AND tool profile (P0-1).
+     * Non-admin profiles advertise only the lean core toolset (~8-11 tools, <1,000 tokens)
+     * unless `includeFullCatalog=true` is explicitly requested.
+     * Server-side tools/call enforcement always checks AuthorizationEngine independently.
      */
-    fun toolsVisibleFor(profile: AccessProfile): List<Map<String, Any>> {
+    fun toolsVisibleFor(
+        profile: AccessProfile,
+        includeFullCatalog: Boolean = profile.preset == PermissionPreset.FULL_ACCESS
+    ): List<Map<String, Any>> {
         return allTools.filter { tool ->
+            if (!includeFullCatalog && !tool.isCore) return@filter false
             val req = AuthorizationEngine.TOOL_REQUIRED_PERMISSIONS[tool.name] ?: return@filter false
             req.all { it in profile.permissions }
         }.map { it.toMcpMap() }

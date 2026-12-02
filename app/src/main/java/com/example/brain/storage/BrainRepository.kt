@@ -580,7 +580,7 @@ class BrainRepository(
     override suspend fun getOpenConflicts(): List<ConflictRecord> =
         db.conflictDao().getOpen().map { it.toDomain() }
 
-    suspend fun resolveConflict(conflictId: String, status: ConflictStatus) {
+    override suspend fun resolveConflict(conflictId: String, status: ConflictStatus) {
         db.conflictDao().updateStatus(conflictId, status.name)
     }
 
